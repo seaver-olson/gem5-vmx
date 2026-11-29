@@ -157,6 +157,7 @@ namespace X86ISA
             unsigned numInflight() const;
             bool wasStarted();
             bool isTiming();
+            void finish(const Fault &fault, const Result *result);
             bool obsolete() const
             { return generation != walker->tlb->generation(context.thread); }
             std::string name() const {return walker->name();}

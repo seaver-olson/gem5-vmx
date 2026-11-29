@@ -63,7 +63,7 @@ class MMU : public BaseMMU
   private:
     AddrRange m5opRange;
     TLB *const stlb;
-    const bool eager, inclusive;
+    const bool eager, inclusive, guestCache;
     void install(TLB &l1, const BankEntry &entry, unsigned thread);
     void promote(TLB &l1, const BankEntry &entry, unsigned thread);
 
@@ -96,6 +96,11 @@ class MMU : public BaseMMU
     void init() override;
     void demapPage(Addr address, uint64_t asn) override;
     void takeOverFrom(BaseMMU *old) override;
+    bool
+    cachesGuest() const
+    {
+        return stlb && guestCache;
+    }
     DrainState drain() override;
     Fault translateAtomic(const RequestPtr &req, ThreadContext *tc,
                           Mode mode) override;

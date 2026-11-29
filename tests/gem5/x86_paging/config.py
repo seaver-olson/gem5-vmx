@@ -147,6 +147,9 @@ parser.add_argument(
     action="store_true",
     help="Run standalone EPT walker tests in all memory modes",
 )
+parser.add_argument(
+    "--nested-tlb", choices=["uncached", "stage1"], default="uncached"
+)
 args = parser.parse_args()
 if args.combined_hit_cycles < 0:
     parser.error("--combined-hit-cycles must be nonnegative")
@@ -275,6 +278,7 @@ def configure_tlb(cpu):
             seed=args.tlb_seed,
             fill=args.tlb_fill,
             inclusion=args.tlb_inclusion,
+            nested=args.nested_tlb,
         )
     else:
         # The original fixture deliberately checks a shared I/D TLB.

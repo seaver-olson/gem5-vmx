@@ -71,8 +71,11 @@ MMU::MMU(const X86MMUParams &p)
       m5opRange(p.system->m5opRange()),
       stlb(p.stlb),
       eager(p.fill_policy == "eager"),
-      inclusive(p.inclusion == "inclusive")
+      inclusive(p.inclusion == "inclusive"),
+      guestCache(p.nested_mode == "stage1")
 {
+    fatal_if(!guestCache && p.nested_mode != "uncached",
+             "Unknown x86 nested translation cache mode");
     fatal_if(!eager && p.fill_policy != "stlb_first",
              "Unknown TLB fill policy");
     fatal_if(!inclusive && p.inclusion != "independent",
@@ -273,6 +276,10 @@ applyFinalType(const RequestPtr &req, CR0 cr0, RegVal pat, uint8_t index,
 CombinedTag
 bankTag(const TranslationContext &context)
 {
+    if (context.ept) {
+        return combinedTag(context.tag, context.cr3, context.cr4,
+                           context.m5reg, *context.ept);
+    }
     return {context.tag.thread, 0, context.tag.addressSpace, 0};
 }
 
@@ -280,6 +287,7 @@ BankEntry
 stageMapping(const TranslationContext &context, const TlbEntry &entry)
 {
     BankEntry result{};
+    result.kind = context.ept ? MappingKind::Guest : MappingKind::Native;
     result.tag = bankTag(context);
     result.linearBase = entry.vaddr;
     result.guestBase = entry.paddr;
@@ -448,7 +456,8 @@ class MMU::WalkContinuation :
     lookupLevel(TLB &level)
     {
         ++level.levelStats.probes;
-        auto entry = probe(level, MappingKind::Native);
+        auto entry = probe(level, snapshot->ept ? MappingKind::Guest
+                                                : MappingKind::Native);
         if (!translation || !level.lookupCycles) {
             respond(level, entry);
             return;
@@ -493,7 +502,7 @@ class MMU::WalkContinuation :
     void
     startHierarchy()
     {
-        if (snapshot->ept) {
+        if (snapshot->ept && !mmu.guestCache) {
             walk();
         } else {
             lookupLevel(cache);
@@ -560,7 +569,7 @@ class MMU::WalkContinuation :
                 if (!cache.banked()) {
                     cache.insert(result->entry.vaddr, result->entry,
                                  result->context);
-                } else if (!snapshot->ept) {
+                } else if (!snapshot->ept || mmu.guestCache) {
                     mmu.install(cache, stageMapping(*snapshot, result->entry),
                                 snapshot->slot);
                 }

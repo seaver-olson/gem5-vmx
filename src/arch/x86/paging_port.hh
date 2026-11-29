@@ -20,7 +20,8 @@ enum class PagingStage
 {
     Other,
     Guest,
-    Ept
+    EptTable,
+    EptFinal
 };
 
 struct PagingAttributes
@@ -83,6 +84,15 @@ class PagingPort : public QueuedRequestPort
         explicit Traffic(statistics::Group *parent);
         statistics::Scalar guestReads, eptReads, guestUpdates, eptUpdates;
         statistics::Scalar retries;
+        statistics::Vector starts, successes, faults, cancellations;
+        statistics::Vector reads, updates, rejected;
+        void finished(PagingStage stage, bool success, bool cancelled);
+        static unsigned
+        index(PagingStage stage)
+        {
+            return unsigned(stage) - 1;
+        }
+
         void accepted(PagingStage stage, bool update);
     } traffic;
 

@@ -56,6 +56,7 @@ class X86MMU(BaseMMU):
     dtb = X86TLB(entry_type="data")
 
     stlb = Param.X86TLB(NULL, "Core-shared second-level TLB")
+    nested_mode = Param.String("uncached", "uncached or stage1")
     fill_policy = Param.String("eager", "eager or stlb_first")
     inclusion = Param.String("independent", "independent or inclusive")
 
@@ -69,6 +70,7 @@ class X86MMU(BaseMMU):
         seed=1,
         fill="eager",
         inclusion="independent",
+        nested="uncached",
     ):
         """Install the split L1 and shared Skylake-client STLB on one MMU."""
         delays = {"geometry": (0, 0, 0), "illustrative": (1, 1, 8)}[timing]
@@ -89,6 +91,7 @@ class X86MMU(BaseMMU):
                 seed=seed,
             )
 
+        self.nested_mode = nested
         self.fill_policy = fill
         self.inclusion = inclusion
         self.stlb = X86TLB(
