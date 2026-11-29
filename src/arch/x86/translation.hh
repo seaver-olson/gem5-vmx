@@ -24,6 +24,8 @@ class PagingPort;
 struct TranslationContext
 {
     TlbContext tag;
+    ThreadID slot;
+    bool page1G;
     uint64_t generation;
     std::optional<EptConfig> ept;
     uint64_t eptCapabilities = 0;

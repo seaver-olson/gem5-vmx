@@ -92,12 +92,14 @@ class X86MMU(BaseMMU):
         self.fill_policy = fill
         self.inclusion = inclusion
         self.stlb = X86TLB(
+            size=0,
             entry_type="unified",
             banks=[bank(128, 12, [12, 21, 22]), bank(4, 4, [30])],
             walker=NULL,
             lookup_cycles=delays[2],
         )
         self.itb = X86TLB(
+            size=0,
             entry_type="instruction",
             banks=[
                 bank(16, 8, [12], "dynamic"),
@@ -107,6 +109,7 @@ class X86MMU(BaseMMU):
             lookup_cycles=delays[0],
         )
         self.dtb = X86TLB(
+            size=0,
             entry_type="data",
             banks=[bank(16, 4, [12]), bank(8, 4, [21, 22]), bank(1, 4, [30])],
             next_level=self.stlb,

@@ -10,6 +10,7 @@ from m5.objects import (
     AtomicSimpleCPU,
     Cache,
     DerivO3CPU,
+    L2XBar,
     Root,
     SimpleMemory,
     SrcClockDomain,
@@ -29,6 +30,31 @@ parser.add_argument("--caches", action="store_true")
 parser.add_argument("--combined-entries", type=int, default=0)
 parser.add_argument("--combined-hit-cycles", type=int, default=0)
 parser.add_argument("--guest-entries", type=int, default=64)
+parser.add_argument(
+    "--tlb-profile", choices=["legacy", "skylake-client"], default="legacy"
+)
+parser.add_argument(
+    "--tlb-timing", choices=["geometry", "illustrative"], default="geometry"
+)
+parser.add_argument(
+    "--tlb-cycles", type=int, nargs=3, metavar=("ITLB", "DTLB", "STLB")
+)
+parser.add_argument(
+    "--tlb-replacement", choices=["lru", "fifo", "random"], default="lru"
+)
+parser.add_argument("--tlb-index", choices=["vpn", "xor"], default="vpn")
+parser.add_argument("--tlb-seed", type=int, default=1)
+parser.add_argument(
+    "--tlb-fill", choices=["eager", "stlb_first"], default="eager"
+)
+parser.add_argument(
+    "--tlb-inclusion",
+    choices=["independent", "inclusive"],
+    default="independent",
+)
+parser.add_argument(
+    "--page1g", action="store_true", help="Advertise CPUID PDPE1GB"
+)
 parser.add_argument("--combined-fixture", action="store_true")
 parser.add_argument("--benchmark-pages", type=int, metavar="1..128")
 parser.add_argument("--benchmark-native", action="store_true")
@@ -67,6 +93,7 @@ parser.add_argument(
         "vmx_address",
         "vmx_msrs",
         "paging",
+        "paging_1g",
         "legacy",
         "pae",
         "gdb",
@@ -227,11 +254,37 @@ if args.caches:
 else:
     system.cpu.icache_port = system.membus.cpu_side_ports
     system.cpu.dcache_port = system.membus.cpu_side_ports
-# Deliberately share the TLB: a data fill must also enforce fetch permissions.
-system.cpu.mmu.dtb.size = args.guest_entries
-system.cpu.mmu.dtb.combined_entries = args.combined_entries
-system.cpu.mmu.dtb.combined_hit_latency = args.combined_hit_cycles
-system.cpu.mmu.itb = system.cpu.mmu.dtb
+
+
+def configure_tlb(cpu):
+    if args.tlb_profile == "skylake-client":
+        if (
+            args.combined_entries
+            or args.combined_hit_cycles
+            or args.guest_entries != 64
+        ):
+            parser.error(
+                "legacy TLB sizes and hit latency require --tlb-profile legacy"
+            )
+        cpu.mmu.configureHierarchy(
+            threads=int(cpu.numThreads),
+            timing=args.tlb_timing,
+            cycles=args.tlb_cycles,
+            replacement=args.tlb_replacement,
+            indexing=args.tlb_index,
+            seed=args.tlb_seed,
+            fill=args.tlb_fill,
+            inclusion=args.tlb_inclusion,
+        )
+    else:
+        # The original fixture deliberately checks a shared I/D TLB.
+        cpu.mmu.dtb.size = args.guest_entries
+        cpu.mmu.dtb.combined_entries = args.combined_entries
+        cpu.mmu.dtb.combined_hit_latency = args.combined_hit_cycles
+        cpu.mmu.itb = cpu.mmu.dtb
+
+
+configure_tlb(system.cpu)
 if args.caches and not args.direct_walker:
     system.walkcache = Cache(
         size="8KiB",
@@ -243,14 +296,32 @@ if args.caches and not args.direct_walker:
         tgts_per_mshr=8,
     )
     system.walkcache.mem_side = system.membus.cpu_side_ports
-    system.cpu.mmu.dtb.walker.port = system.walkcache.cpu_side
+    if args.tlb_profile == "skylake-client":
+        system.walkbus = L2XBar(
+            width=64,
+            frontend_latency=0,
+            forward_latency=0,
+            response_latency=0,
+            snoop_response_latency=0,
+        )
+        system.walkbus.mem_side_ports = system.walkcache.cpu_side
+        walker_port = system.walkbus.cpu_side_ports
+    else:
+        walker_port = system.walkcache.cpu_side
 else:
-    system.cpu.mmu.dtb.walker.port = system.membus.cpu_side_ports
+    walker_port = system.membus.cpu_side_ports
+system.cpu.mmu.dtb.walker.port = walker_port
+if args.tlb_profile == "skylake-client":
+    system.cpu.mmu.itb.walker.port = walker_port
 system.cpu.createInterruptController()
 system.cpu.createThreads()
 address_sizes = list(system.cpu.isa[0].LongModeAddressSize)
 address_sizes[0] = (int(address_sizes[0]) & ~0xFF) | args.physical_bits
 system.cpu.isa[0].LongModeAddressSize = address_sizes
+if args.page1g:
+    extended = list(system.cpu.isa[0].FamilyModelSteppingBrandFeatures)
+    extended[2] = int(extended[2]) | (1 << 26)
+    system.cpu.isa[0].FamilyModelSteppingBrandFeatures = extended
 if args.pcid:
     features = list(system.cpu.isa[0].FamilyModelStepping)
     features[3] = int(features[3]) | (1 << 17)
@@ -261,12 +332,11 @@ if args.switch_to:
         "timing": TimingSimpleCPU,
         "o3": DerivO3CPU,
     }[args.switch_to](cpu_id=0, switched_out=True)
-    system.switch_cpu.mmu.dtb.size = args.guest_entries
-    system.switch_cpu.mmu.dtb.combined_entries = args.combined_entries
-    system.switch_cpu.mmu.dtb.combined_hit_latency = args.combined_hit_cycles
-    system.switch_cpu.mmu.itb = system.switch_cpu.mmu.dtb
+    configure_tlb(system.switch_cpu)
     system.switch_cpu.createThreads()
     system.switch_cpu.isa[0].LongModeAddressSize = address_sizes
+    if args.page1g:
+        system.switch_cpu.isa[0].FamilyModelSteppingBrandFeatures = extended
     if args.pcid:
         system.switch_cpu.isa[0].FamilyModelStepping = features
 system.cpu.interrupts[0].pio = system.membus.mem_side_ports
@@ -364,7 +434,7 @@ if (
     raise SystemExit(event.getCode() or 1)
 
 expected = bytes.fromhex("efcdab89674523011032547698badcfe")
-if args.guest == "paging":
+if args.guest in ("paging", "paging_1g"):
     assert (
         Path(m5.options.outdir) / "functional.bin"
     ).read_bytes() == expected
