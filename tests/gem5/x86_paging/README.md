@@ -9,6 +9,74 @@ Run the CPU/memory/checkpoint/takeover matrix with
 and simulator statistics under `m5out-paging-matrix`. CI runs this job without
 `continue-on-error`; it is independent of the Linux boot job.
 
+## Split L1 TLBs and a core-shared STLB
+
+Pass `--tlb-profile skylake-client` to `config.py` for separate instruction
+and data L1 TLBs. Both look up the same STLB. A miss there starts the
+originating L1's page walker. Each core gets its own hierarchy.
+
+| Bank | Page sizes | Sets × ways | Entries |
+| --- | --- | ---: | ---: |
+| L1 instruction | 4 KiB | 16 × 8 | 128 |
+| L1 instruction | 2 and 4 MiB | 1 × 8 | 8 per logical thread |
+| L1 data | 4 KiB | 16 × 4 | 64 |
+| L1 data | 2 and 4 MiB | 8 × 4 | 32 |
+| L1 data | 1 GiB | 1 × 4 | 4 |
+| STLB | 4 KiB, 2 MiB and 4 MiB together | 128 × 12 | 1,536 |
+| STLB | 1 GiB | 4 × 4 | 16 |
+
+Intel publishes the capacity and SMT sharing of these banks. The model
+implements fixed sharing as equal ways per set. The 4 KiB instruction bank
+shares its ways dynamically. Intel leaves associativity blank for the large
+instruction bank, so the model gives each logical thread one private set.
+Instruction fetches from a 1 GiB page use the STLB. [Intel Optimization
+Reference Manual, Table 2-17, revision 050](https://cdrdv2-public.intel.com/821613/355308-Optimization-Reference-Manual-050-Changes-Doc.pdf)
+
+Each bank uses one replacement pool for the mappings that fit it. Native
+execution caches final native translations. Under EPT, `--nested-tlb`
+selects `combined` (the profile default), `stage1`, `hybrid`, or `uncached`.
+The stage-one experiment retains the guest result and still walks final EPT.
+Hybrid checks for a final mapping at either level before using a guest
+result. These nested policies are experimental.
+
+The default timing preset, `geometry`, charges zero lookup cycles.
+`--tlb-timing illustrative` charges one L1 cycle and eight additional STLB
+cycles on both hits and misses. Candidate sizes and kinds are probed in
+parallel at each level. Atomic execution uses the same fills and replacement
+synchronously. Functional translation bypasses both levels. Hardware
+calibration, lookup bandwidth, and contention inside a bank remain open.
+
+The defaults are VPN low-bit indexing, LRU, eager fills of both levels, and
+independent retention. LRU updates on insertion and on selection of a
+usable resident translation. Use `--tlb-index xor`, `--tlb-replacement fifo` or
+`random`, `--tlb-seed`, `--tlb-fill stlb_first`, and
+`--tlb-inclusion inclusive` to vary them. An STLB-first fill promotes on the
+next usable STLB hit. Inclusive replacement removes matching entries from
+both L1s. Architectural invalidation reaches all three levels in either
+retention mode. Custom Python configurations can change each bank's sets,
+ways, page sizes, indexing, replacement, and SMT sharing. The harness also
+accepts overrides such as `--tlb-bank stlbCommon 128 6` and
+`--tlb-cycles 1 1 6`.
+
+Run the focused tests and matched dependent-load experiments with
+
+```sh
+scons -Q -j4 build/X86/arch/x86/tlb_bank.test.opt build/X86/gem5.opt
+build/X86/arch/x86/tlb_bank.test.opt
+python3 tests/gem5/x86_paging/hierarchy_tests.py
+```
+
+The runner saves resolved bank geometry, commands, checksums, descriptor
+reads, and simulated ticks in `m5out/hierarchy-tests/manifest.json`.
+Data and instruction-fetch hits are reported separately. Each benchmark
+starts after a drain and TLB flush and preserves translation state for
+4,096 dependent loads. Counter groups named `hierarchy` count physical
+probes, per-kind tag matches and selected hits. Each walker's `traffic`
+group distinguishes guest descriptors, EPT for guest tables, and final EPT.
+Rejected sends and A/D updates have their own counters.
+
+## Legacy paging matrix
+
 The 59-case matrix includes cached and uncached MinorCPU IA-32e paging runs.
 They check cold and warm NX at each level, nonpresent and reserved-entry
 fetch faults, CR2 and error codes, and return from the exception handler.

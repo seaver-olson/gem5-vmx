@@ -104,11 +104,13 @@ class PagingTester : public SimObject, public BaseMMU::Translation
                          InheritedWrite, Rmw };
     void setupEpt(bool presetAD, bool eptAD = false, bool largeGuest = false);
     void buildCombinedCases();
+    void buildBankCases();
+    void bankConflictCases();
     void setupCombined(bool large = false, bool ept_ad = true);
     void combinedByte(const char *label, Addr va, Addr hpa, uint8_t data,
                       unsigned guest_reads, unsigned ept_reads,
                       BaseMMU::Mode mode = BaseMMU::Read, bool rmw = false,
-                      bool uncached = false);
+                      bool uncached = false, unsigned levels = 0);
     void combinedDenied(bool execute);
     void combinedDirty(bool guest_dirty, bool ept_ad, bool rmw);
     void combinedRace();

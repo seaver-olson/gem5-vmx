@@ -72,9 +72,10 @@ MMU::MMU(const X86MMUParams &p)
       stlb(p.stlb),
       eager(p.fill_policy == "eager"),
       inclusive(p.inclusion == "inclusive"),
-      guestCache(p.nested_mode == "stage1")
+      guestCache(p.nested_mode == "stage1" || p.nested_mode == "hybrid"),
+      finalCache(p.nested_mode == "combined" || p.nested_mode == "hybrid")
 {
-    fatal_if(!guestCache && p.nested_mode != "uncached",
+    fatal_if(!guestCache && !finalCache && p.nested_mode != "uncached",
              "Unknown x86 nested translation cache mode");
     fatal_if(!eager && p.fill_policy != "stlb_first",
              "Unknown TLB fill policy");
@@ -244,9 +245,9 @@ combinedTag(TlbContext tag, CR3 cr3, CR4 cr4, HandyM5Reg handy,
 // can be replaced while that lookup is in flight.
 std::optional<CombinedEntry>
 candidateFor(const TranslationContext &context, const TlbEntry *guest,
-             const TLB &cache)
+             bool enabled)
 {
-    if (!guest || !cache.combined.enabled()) {
+    if (!guest || !enabled) {
         return std::nullopt;
     }
 
@@ -417,36 +418,93 @@ class MMU::WalkContinuation :
         return entry;
     }
 
+    // In hybrid mode an L1 stage-one match remains an alternative while
+    // the STLB is being searched for a final mapping. Never retain a slot.
+    std::optional<BankEntry> stageHit;
+    TLB *stageLevel = nullptr;
+    Fault stageFault;
+
     void
-    respond(TLB &level, const std::optional<BankEntry> &entry)
+    considerStage(TLB &level, const std::optional<BankEntry> &entry)
+    {
+        if (!entry) {
+            return;
+        }
+        const auto index =
+            TLB::LevelStats::index(entry->kind, snapshot->accessMode);
+        Fault fault = stagePermission(*snapshot, *entry);
+        if (fault) {
+            ++level.levelStats.denied[index];
+            if (!stageFault) {
+                stageFault = fault;
+            }
+        } else if (FullSystem && snapshot->accessMode == BaseMMU::Write &&
+                   !entry->guestDirty) {
+            ++level.levelStats.dirty[index];
+        } else if (!stageHit) {
+            stageHit = entry;
+            stageLevel = &level;
+        }
+    }
+
+    bool
+    useFinal(TLB &level, const BankEntry &entry)
+    {
+        const auto mode = snapshot->accessMode;
+        const auto access = finalAccess(mode, snapshot->flags);
+        const auto index = TLB::LevelStats::index(entry.kind, mode);
+        if (stagePermission(*snapshot, entry) ||
+            !(entry.eptPermissions & (1U << unsigned(access)))) {
+            ++level.levelStats.denied[index];
+            return false;
+        }
+        if ((mode == BaseMMU::Write && !entry.guestDirty) ||
+            (access == EptAccess::Write && !entry.eptDirtyReady)) {
+            ++level.levelStats.dirty[index];
+            return false;
+        }
+        if (stageHit) {
+            ++stageLevel->levelStats
+                  .superseded[TLB::LevelStats::index(stageHit->kind, mode)];
+        }
+        level.selected(entry, snapshot->slot, mode);
+        if (&level != &cache) {
+            mmu.promote(cache, entry, snapshot->slot);
+        }
+        req->setPaddr(entry.hostBase |
+                      (snapshot->linearAddress & mask(entry.shift)));
+        applyFinalType(req, snapshot->cr0, snapshot->pat, entry.patIndex,
+                       entry.eptType, entry.ignorePat, access);
+        complete(mmu.finalizePhysical(req, mode, snapshot->apicBase,
+                                      snapshot->tag.thread));
+        return true;
+    }
+
+    void
+    respond(TLB &level, const std::optional<BankEntry> &stage,
+            const std::optional<BankEntry> &final)
     {
         if (squashed() ||
             snapshot->generation != cache.generation(snapshot->tag.thread)) {
             complete(std::make_shared<ReExec>());
             return;
         }
-        if (entry) {
-            const auto index =
-                TLB::LevelStats::index(entry->kind, snapshot->accessMode);
-            if (Fault fault = stagePermission(*snapshot, *entry)) {
-                ++level.levelStats.denied[index];
-                complete(fault);
-                return;
-            }
-            if (FullSystem && snapshot->accessMode == BaseMMU::Write &&
-                !entry->guestDirty) {
-                ++level.levelStats.dirty[index];
-            } else {
-                level.selected(*entry, snapshot->slot, snapshot->accessMode);
-                if (&level != &cache) {
-                    mmu.promote(cache, *entry, snapshot->slot);
-                }
-                useStage(stageResult(*entry));
-                return;
-            }
+        considerStage(level, stage);
+        if (final && useFinal(level, *final)) {
+            return;
         }
-        if (&level == &cache) {
+        const bool prefer_final = snapshot->ept && mmu.finalCache;
+        if (&level == &cache && (prefer_final || (!stageHit && !stageFault))) {
             lookupLevel(*mmu.stlb);
+        } else if (stageHit) {
+            stageLevel->selected(*stageHit, snapshot->slot,
+                                 snapshot->accessMode);
+            if (stageLevel != &cache) {
+                mmu.promote(cache, *stageHit, snapshot->slot);
+            }
+            useStage(stageResult(*stageHit));
+        } else if (stageFault) {
+            complete(stageFault);
         } else {
             walk();
         }
@@ -456,14 +514,20 @@ class MMU::WalkContinuation :
     lookupLevel(TLB &level)
     {
         ++level.levelStats.probes;
-        auto entry = probe(level, snapshot->ept ? MappingKind::Guest
-                                                : MappingKind::Native);
+        std::optional<BankEntry> stage, final;
+        if (!snapshot->ept || mmu.guestCache) {
+            stage = probe(level, snapshot->ept ? MappingKind::Guest
+                                               : MappingKind::Native);
+        }
+        if (snapshot->ept && mmu.finalCache) {
+            final = probe(level, MappingKind::Combined);
+        }
         if (!translation || !level.lookupCycles) {
-            respond(level, entry);
+            respond(level, stage, final);
             return;
         }
-        auto reply = [self = shared_from_this(), &level, entry] {
-            self->respond(level, entry);
+        auto reply = [self = shared_from_this(), &level, stage, final] {
+            self->respond(level, stage, final);
         };
         mmu.schedule(
             new EventFunctionWrapper(reply, level.name() + ".lookup", true),
@@ -502,7 +566,7 @@ class MMU::WalkContinuation :
     void
     startHierarchy()
     {
-        if (snapshot->ept && !mmu.guestCache) {
+        if (snapshot->ept && !mmu.guestCache && !mmu.finalCache) {
             walk();
         } else {
             lookupLevel(cache);
@@ -524,7 +588,8 @@ class MMU::WalkContinuation :
         }
         const auto access = finalAccess(snapshot->accessMode, snapshot->flags);
         const uint8_t pat_index = guest ? guest->patIndex() : 0;
-        auto candidate = candidateFor(*snapshot, guest, cache);
+        auto candidate = candidateFor(
+            *snapshot, guest, cache.combined.enabled() || mmu.cachesFinal());
         const ept::LookupInput input(guestPhysical, access, *snapshot->ept,
                                      false, snapshot->cr0.cd);
         ept::walkTiming(
@@ -1158,7 +1223,9 @@ MMU::resolveEpt(const RequestPtr &req, const TranslationContext &context,
                                  context.cr0.cd);
     const uint8_t pat_index = guest ? guest->patIndex() : 0;
     auto candidate =
-        functional ? std::nullopt : candidateFor(context, guest, cache);
+        functional ? std::nullopt
+                   : candidateFor(context, guest,
+                                  cache.combined.enabled() || cachesFinal());
     const auto result =
         functional
             ? ept::walkFunctional(*context.port, req->requestorId(), input,
@@ -1203,7 +1270,12 @@ MMU::finishEpt(const RequestPtr &req, const TranslationContext &context,
         entry.eptDirtyReady = !input.config.accessedDirty ||
                               bits(result.entry, 9) ||
                               input.access == EptAccess::Write;
-        if (cache.combined.insert(entry)) {
+        if (cache.banked()) {
+            BankEntry mapping{};
+            static_cast<CombinedEntry &>(mapping) = entry;
+            mapping.kind = MappingKind::Combined;
+            install(cache, mapping, context.slot);
+        } else if (cache.combined.insert(entry)) {
             ++cache.combinedStats.evictions;
         }
     }

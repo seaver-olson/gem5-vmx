@@ -11,6 +11,7 @@
 #include "arch/x86/paging.hh"
 #include "arch/x86/paging_tester.hh"
 #include "arch/x86/tlb.hh"
+#include "arch/x86/tlb_bank_config.hh"
 #include "base/logging.hh"
 #include "cpu/base.hh"
 #include "mem/packet_access.hh"
@@ -39,6 +40,11 @@ class EptTranslation : public BaseMMU::Translation
     explicit EptTranslation(Callback callback,
                             std::shared_ptr<bool> cancelled = nullptr)
         : callback(std::move(callback)), cancelled(std::move(cancelled)) {}
+    bool
+    wasDelayed() const
+    {
+        return delayed;
+    }
     bool squashed() const override { return cancelled && *cancelled; }
     void markDelayed() override
     {
@@ -153,12 +159,28 @@ PagingTester::setupCombined(bool large, bool ept_ad)
 void
 PagingTester::combinedByte(const char *label, Addr va, Addr hpa, uint8_t data,
                            unsigned guest_reads, unsigned ept_reads,
-                           BaseMMU::Mode mode, bool rmw, bool uncached)
+                           BaseMMU::Mode mode, bool rmw, bool uncached,
+                           unsigned levels)
 {
     auto &port = tlb->getWalker()->pagingPort();
     const auto before_guest = port.traffic.guestReads.value();
     const auto before_ept = port.traffic.eptReads.value();
     const Tick start = curTick();
+    auto *origin =
+        static_cast<TLB *>(mode == BaseMMU::Execute ? mmu->itb : mmu->dtb);
+    Cycles cycles = tlb->combinedHitLatency;
+    if (origin->banked()) {
+        cycles = levels ? origin->lookupCycles : Cycles(0);
+        if (levels == 2) {
+            cycles += static_cast<TLB *>(origin->nextLevel())->lookupCycles;
+        }
+    }
+    const Tick expected = tc->getCpuPtr()->cyclesToTicks(cycles);
+    const bool nested = static_cast<ISA *>(tc->getIsaPtr())
+                            ->vmxState()
+                            .eptConfig()
+                            .has_value();
+    const Addr tables = nested ? HostTables : Tables;
     // Observe disjoint physical ranges independently of the producer's
     // stage tags. Timing responses correspond to accepted requests.
     auto observed = std::make_shared<std::array<unsigned, 3>>();
@@ -167,7 +189,7 @@ PagingTester::combinedByte(const char *label, Addr va, Addr hpa, uint8_t data,
             return;
         }
         const Addr addr = pkt->getAddr();
-        if (addr >= HostTables && addr < HostTables + 4 * 4096) {
+        if (addr >= tables && addr < tables + 4 * 4096) {
             ++(*observed)[0];
         } else if (addr >= EptRoot && addr < DataPtes + 4096) {
             ++(*observed)[1];
@@ -177,6 +199,16 @@ PagingTester::combinedByte(const char *label, Addr va, Addr hpa, uint8_t data,
     };
     if (system->isTimingMode()) {
         inspectResponse = observe;
+        if (levels && (guest_reads || ept_reads)) {
+            inspectAttributes = [=, first = true](PacketPtr pkt) mutable {
+                if (first) {
+                    first = false;
+                    panic_if(curTick() != start + expected,
+                             "%s: first descriptor at %llu instead of %llu",
+                             label, curTick(), start + expected);
+                }
+            };
+        }
     } else {
         inspectAttributes = observe;
     }
@@ -191,16 +223,16 @@ PagingTester::combinedByte(const char *label, Addr va, Addr hpa, uint8_t data,
                                        BaseMMU::Mode) {
         panic_if(fault || out->getPaddr() != hpa,
                  "%s: wrong final mapping at %#x", label, va);
-        if (system->isTimingMode() && !guest_reads && !ept_reads) {
-            const Tick delay =
-                tc->getCpuPtr()->cyclesToTicks(tlb->combinedHitLatency);
-            panic_if(curTick() - start != delay,
+        const Tick translation_ticks = curTick() - start;
+        if (system->isTimingMode() && !guest_reads && !ept_reads &&
+            (!origin->banked() || levels)) {
+            panic_if(curTick() - start != expected,
                      "%s: hit completed after %llu ticks, expected %llu",
-                     label, curTick() - start, delay);
+                     label, curTick() - start, expected);
         }
         const auto type = uncached ? paging::MemoryType::Uncacheable
                                    : paging::MemoryType::WriteBack;
-        panic_if(out->memoryType() != type ||
+        panic_if((nested && out->memoryType() != type) ||
                      out->isUncacheable() != uncached ||
                      bool(out->getFlags() & Request::STRICT_ORDER) != uncached,
                  "%s: incorrect final memory attributes", label);
@@ -224,8 +256,9 @@ PagingTester::combinedByte(const char *label, Addr va, Addr hpa, uint8_t data,
                      " expected %u/%u, one packet, %#x",
                      label, g, e, (*observed)[0], (*observed)[1],
                      (*observed)[2], byte, guest_reads, ept_reads, data);
-            inform("Combined %s guest=%u ept=%u byte=%#x ticks=%llu", label, g,
-                   e, byte, curTick() - start);
+            inform("Combined %s guest=%u ept=%u byte=%#x ticks=%llu "
+                   "translation_ticks=%llu",
+                   label, g, e, byte, curTick() - start, translation_ticks);
             delete response;
             inspectAttributes = {};
             inspectResponse = {};
@@ -269,9 +302,13 @@ PagingTester::combinedDirty(bool guest_dirty, bool ept_ad, bool rmw)
     });
     cases.emplace_back([=, &traffic, this] {
         *before = {traffic.guestUpdates.value(), traffic.eptUpdates.value()};
-        const unsigned ept_reads = !guest_dirty ? 24 : ept_ad ? 4 : 0;
+        const bool only_final = tlb->banked() && !mmu->cachesGuest();
+        const bool rewalk = !guest_dirty || (only_final && ept_ad);
+        const unsigned ept_reads = !guest_dirty ? 24
+                                   : ept_ad     ? (only_final ? 20 : 4)
+                                                : 0;
         combinedByte("first write access", Virtual, hpa, rmw ? 0x90 : 0xa5,
-                     guest_dirty ? 0 : 4, ept_reads,
+                     rewalk ? 4 : 0, ept_reads,
                      rmw ? BaseMMU::Read : BaseMMU::Write, rmw);
     });
     cases.emplace_back([=, &traffic, this] {
@@ -297,7 +334,19 @@ PagingTester::combinedDenied(bool execute)
     auto req = std::make_shared<Request>(Virtual, 1, flags,
                                          system->getRequestorId(this), Virtual,
                                          tc->contextId());
-    const auto fallbacks = tlb->combinedStats.permissionFallbacks.value();
+    auto fallbacks = [=, this] {
+        auto *origin =
+            static_cast<TLB *>(mode == BaseMMU::Execute ? mmu->itb : mmu->dtb);
+        if (!tlb->banked()) {
+            return tlb->combinedStats.permissionFallbacks.value();
+        }
+        unsigned index = TLB::LevelStats::index(MappingKind::Combined, mode);
+        return origin->levelStats.denied[index].value() +
+               static_cast<TLB *>(origin->nextLevel())
+                   ->levelStats.denied[index]
+                   .value();
+    };
+    const auto before = fallbacks();
     auto done = [=, this](const Fault &fault, const RequestPtr &,
                           ThreadContext *, BaseMMU::Mode) {
         auto *exit = dynamic_cast<VmxExitFault *>(fault.get());
@@ -306,8 +355,7 @@ PagingTester::combinedDenied(bool execute)
                      exit->info().qualification != qual ||
                      exit->info().guestPhysicalAddress !=
                          Physical + (Virtual & 4095) ||
-                     tlb->combinedStats.permissionFallbacks.value() !=
-                         fallbacks + 1,
+                     fallbacks() <= before,
                  "Combined permission fallback lost the final EPT violation");
         awaiting = false;
         schedule(nextEvent, curTick() + 1);
@@ -365,7 +413,12 @@ PagingTester::combinedRace()
         const CombinedTag tag{tc->contextId(), Tables, 0, eptp};
         panic_if(++*calls != 1 || !*held ||
                      !dynamic_cast<ReExec *>(fault.get()) ||
-                     tlb->combined.lookup(tag, Virtual, 1),
+                     tlb->combined.lookup(tag, Virtual, 1) ||
+                     (tlb->banked() && (tlb->probe(MappingKind::Combined, tag,
+                                                   Virtual, 1, 0, false) ||
+                                        static_cast<TLB *>(tlb->nextLevel())
+                                            ->probe(MappingKind::Combined, tag,
+                                                    Virtual, 1, 0, false))),
                  "Invalidated final EPT response escaped cancellation");
         holdResponse = {};
         inspectAttributes = {};
@@ -378,9 +431,214 @@ PagingTester::combinedRace()
     mmu->translateTiming(req, tc, raw, BaseMMU::Read);
 }
 
+// The conflict profile has two common STLB ways, with room in both L1s.
+void
+PagingTester::bankConflictCases()
+{
+    const Addr hpa = HostData + (Virtual & 4095);
+    cases.emplace_back([=, this] {
+        setupCombined();
+        combinedByte("conflict A", Virtual, hpa, 0x90, 4, 20);
+    });
+    cases.emplace_back([=, this] {
+        combinedByte("I-side promotion", Virtual, hpa, 0x90, 0, 0,
+                     BaseMMU::Execute, false, false, 2);
+    });
+    for (unsigned i : {1, 2}) {
+        cases.emplace_back([=, this] {
+            combinedByte("conflicting data page", Virtual + i * 4096,
+                         hpa + i * 4096, 0x90 + i, 4, 20);
+        });
+    }
+    cases.emplace_back([=, this] {
+        const auto eptp =
+            static_cast<ISA *>(tc->getIsaPtr())->vmxState().eptConfig()->eptp;
+        const CombinedTag tag{tc->contextId(), Tables, 0, eptp};
+        auto resident = [&](TLB *level) {
+            return bool(level->probe(MappingKind::Combined, tag, Virtual, 1,
+                                     tc->threadId(), false));
+        };
+        const bool inclusive = mmu->inclusiveFill();
+        panic_if(resident(static_cast<TLB *>(tlb->nextLevel())) ||
+                     resident(tlb) == inclusive ||
+                     resident(static_cast<TLB *>(mmu->itb)) == inclusive,
+                 "STLB eviction did not follow the configured I/D inclusion");
+        combinedByte("after capacity eviction", Virtual, hpa, 0x90,
+                     inclusive ? 4 : 0, inclusive ? 20 : 0);
+    });
+    if (system->isTimingMode() && tlb->lookupCycles) {
+        cases.emplace_back([=, this] {
+            auto *lower = static_cast<TLB *>(tlb->nextLevel());
+            const auto eptp = static_cast<ISA *>(tc->getIsaPtr())
+                                  ->vmxState()
+                                  .eptConfig()
+                                  ->eptp;
+            CombinedTag tag{tc->contextId(), Tables, 0, eptp};
+            auto copy = lower->probe(MappingKind::Combined, tag, Virtual, 1,
+                                     tc->threadId(), false);
+            // Independent retention can satisfy the previous request in L1
+            // after displacing A below. Prime the parent for this interleave.
+            if (!copy) {
+                copy = tlb->probe(MappingKind::Combined, tag, Virtual, 1,
+                                  tc->threadId(), false);
+                panic_if(!copy, "Missing mapping for delayed promotion");
+                lower->fill(*copy, tc->threadId());
+            }
+            tlb->invalidateBanks([](const auto &) { return true; });
+            auto replace = [=, this] {
+                for (unsigned page : {4, 5}) {
+                    auto pressure = *copy;
+                    pressure.linearBase += page * 4096;
+                    lower->fill(pressure, tc->threadId());
+                }
+            };
+            schedule(
+                new EventFunctionWrapper(replace, name() + ".replace", true),
+                curTick() + tc->getCpuPtr()->cyclesToTicks(tlb->lookupCycles) +
+                    1);
+            combinedByte("replacement during promotion", Virtual, hpa, 0x90, 0,
+                         0, BaseMMU::Read, false, false, 2);
+        });
+        cases.emplace_back([this] {
+            const auto eptp = static_cast<ISA *>(tc->getIsaPtr())
+                                  ->vmxState()
+                                  .eptConfig()
+                                  ->eptp;
+            CombinedTag tag{tc->contextId(), Tables, 0, eptp};
+            panic_if(bool(tlb->probe(MappingKind::Combined, tag, Virtual, 1,
+                                     tc->threadId(), false)) ==
+                         mmu->inclusiveFill(),
+                     "Delayed promotion ignored a concurrent parent eviction");
+            schedule(nextEvent, curTick() + 1);
+        });
+    }
+    cases.emplace_back([this] { finishEpt(); });
+}
+
+void
+PagingTester::buildBankCases()
+{
+    const Addr hpa = HostData + (Virtual & 4095);
+    const bool final = mmu->cachesFinal();
+    const bool stage = mmu->cachesGuest();
+    cases.emplace_back([this] {
+        setup(Long, false);
+        for (unsigned i = 0; i < descriptors.size(); ++i) {
+            descriptor(i, descriptor(i) | 0x60);
+        }
+        const Addr physical = Physical + (Virtual & 4095);
+        system->physProxy.write<uint8_t>(physical, 0x47);
+        combinedByte("native cold", Virtual, physical, 0x47, 4, 0,
+                     BaseMMU::Read, false, false, 2);
+    });
+    cases.emplace_back([=, this] {
+        setupCombined();
+        auto req = std::make_shared<Request>(Virtual, 1, accessFlags,
+                                             system->getRequestorId(this),
+                                             Virtual, tc->contextId());
+        panic_if(mmu->translateFunctional(req, tc, BaseMMU::Read) ||
+                     req->getPaddr() != hpa,
+                 "Functional translation failed");
+        combinedByte("cold 4KiB", Virtual, hpa, 0x90, 4, 20, BaseMMU::Read,
+                     false, false, stage || final ? 2 : 0);
+    });
+    cases.emplace_back([=, this] {
+        combinedByte("second access", Virtual, hpa, 0x90,
+                     stage || final ? 0 : 4,
+                     final   ? 0
+                     : stage ? 4
+                             : 20,
+                     BaseMMU::Read, false, false,
+                     stage || final ? (mmu->eagerFill() ? 1 : 2) : 0);
+    });
+    if (final) {
+        cases.emplace_back([=, this] {
+            combinedByte("promoted L1", Virtual, hpa, 0x90, 0, 0,
+                         BaseMMU::Read, false, false, 1);
+        });
+        cases.emplace_back([=, this] {
+            tlb->invalidateBanks(
+                [](const auto &e) { return e.kind == MappingKind::Combined; });
+            combinedByte("final STLB before guest L1", Virtual, hpa, 0x90, 0,
+                         0, BaseMMU::Read, false, false, 2);
+        });
+        if (system->isTimingMode() && tlb->lookupCycles) {
+            cases.emplace_back([this] {
+                auto req = std::make_shared<Request>(
+                    Virtual, 1, accessFlags, system->getRequestorId(this),
+                    Virtual, tc->contextId());
+                auto cb = std::make_unique<EptTranslation>(
+                    [this](const Fault &fault, const RequestPtr &out,
+                           ThreadContext *, BaseMMU::Mode) {
+                        panic_if(!dynamic_cast<ReExec *>(fault.get()) ||
+                                     out->hasPaddr(),
+                                 "Obsolete bank hit escaped");
+                        awaiting = false;
+                        schedule(nextEvent, curTick() + 1);
+                    });
+                auto *raw = cb.get();
+                continuations.push_back(std::move(cb));
+                awaiting = true;
+                mmu->translateTiming(req, tc, raw, BaseMMU::Read);
+                panic_if(!raw->wasDelayed() ||
+                             mmu->drain() != DrainState::Draining,
+                         "Pending bank lookup escaped delay or drain");
+                mmu->invalidateLinear(Virtual, tc);
+            });
+        }
+    }
+    cases.emplace_back([this] { finishEpt(); });
+    cases.emplace_back([=, this] {
+        setupCombined(true);
+        combinedByte("cold 2MiB", Virtual, hpa + 3 * 4096, 0x93, 3, 16);
+    });
+    cases.emplace_back([this] { finishEpt(); });
+    for (auto test : {EptTest::GuestFault, EptTest::TableRead,
+                      EptTest::TableMisconfig, EptTest::DataMisconfig}) {
+        cases.emplace_back(
+            [=, this] { eptMmuAccess(BaseMMU::Read, false, false, test); });
+    }
+    if (!final) {
+        return;
+    }
+    cases.emplace_back([=, this] {
+        setupCombined();
+        system->physProxy.write<uint64_t>(DataPtes, HostData | 0x331,
+                                          ByteOrder::little);
+        combinedByte("read-only mapping", Virtual, hpa, 0x90, 4, 20);
+    });
+    cases.emplace_back([this] { combinedDenied(true); });
+    cases.emplace_back([this] { combinedDenied(false); });
+    cases.emplace_back([this] { finishEpt(); });
+    combinedDirty(false, true, false);
+    combinedDirty(true, true, false);
+    combinedDirty(true, true, true);
+    combinedDirty(true, false, false);
+    if (system->isTimingMode()) {
+        cases.emplace_back([this] { combinedRace(); });
+        cases.emplace_back([this] {
+            combinedByte("retry after invalidation", Virtual,
+                         OtherHostData + (Virtual & 4095), 0xeb, 4, 20);
+        });
+        cases.emplace_back([this] { finishEpt(); });
+    }
+    if (!stage && mmu->eagerFill()) {
+        // Exercise back-invalidation only on the two-way test geometry.
+        auto *lower = static_cast<TLB *>(tlb->nextLevel());
+        const auto &geometry = lower->banks.front()->params();
+        if (geometry.sets == 1 && geometry.ways == 2) {
+            bankConflictCases();
+        }
+    }
+}
+
 void
 PagingTester::buildCombinedCases()
 {
+    if (tlb->banked()) {
+        buildBankCases();
+        return;
+    }
     const Addr hpa = HostData + (Virtual & 4095);
     const bool enabled = tlb->combined.enabled();
     cases.emplace_back([=, this] {
@@ -393,12 +651,7 @@ PagingTester::buildCombinedCases()
         combinedByte("cold 4KiB", Virtual, hpa, 0x90, 4, 20);
     });
     cases.emplace_back([=, this] {
-        const bool stage = !tlb->banked() || mmu->cachesGuest();
-        combinedByte("repeat 4KiB", Virtual, hpa, 0x90,
-                     enabled || stage ? 0 : 4,
-                     enabled ? 0
-                     : stage ? 4
-                             : 20);
+        combinedByte("repeat 4KiB", Virtual, hpa, 0x90, 0, enabled ? 0 : 4);
     });
     if (system->isTimingMode() && enabled && tlb->combinedHitLatency) {
         cases.emplace_back([this] {
@@ -1459,7 +1712,24 @@ PagingTester::eptMmuAccess(BaseMMU::Mode mode, bool functional, bool warm,
     auto *cache = static_cast<TLB *>(mode == BaseMMU::Execute ?
                                     mmu->itb : mmu->dtb);
     const TlbContext tag{tc->contextId(), 0};
-    panic_if(bool(cache->lookup(Virtual, false, tag)) != primed,
+    auto resident = [=, this] {
+        if (!cache->banked()) {
+            return bool(cache->lookup(Virtual, false, tag));
+        }
+        const auto eptp =
+            static_cast<ISA *>(tc->getIsaPtr())->vmxState().eptConfig()->eptp;
+        CombinedTag nested{tc->contextId(), Tables, 0, eptp};
+        for (auto *level : {cache, static_cast<TLB *>(cache->nextLevel())}) {
+            for (auto kind : {MappingKind::Guest, MappingKind::Combined}) {
+                if (level->probe(kind, nested, Virtual, 1, tc->threadId(),
+                                 false)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    panic_if(resident() != primed,
              "EPT MMU test did not take the intended TLB hit/miss path");
     if (primed && test != EptTest::DirtyUpdate) {
         // Leave the TLB intact but poison the guest descriptors. This also
@@ -1575,7 +1845,7 @@ PagingTester::eptMmuAccess(BaseMMU::Mode mode, bool functional, bool warm,
         if (!success) {
             panic_if((functional || tableAccess ||
                       current == EptTest::GuestFault) &&
-                     cache->lookup(Virtual, false, tag),
+                         resident(),
                      "Failed guest/functional walk filled the TLB");
             if (current == EptTest::GuestFault) {
                 const auto *page = dynamic_cast<PageFault *>(fault.get());

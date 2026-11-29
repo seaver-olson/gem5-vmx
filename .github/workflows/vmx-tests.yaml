@@ -78,7 +78,8 @@ jobs:
 
             - name: Build VMX unit tests
               run: scons build/X86/arch/x86/vmx_utils.test.opt build/X86/arch/x86/vmcs.test.opt build/X86/arch/x86/paging.test.opt build/X86/arch/x86/ept.test.opt
-                  build/X86/arch/x86/combined_tlb.test.opt build/X86/mem/request.test.opt build/X86/mem/packet.test.opt -j "$(nproc)"
+                  build/X86/arch/x86/combined_tlb.test.opt build/X86/arch/x86/tlb_bank.test.opt build/X86/mem/request.test.opt build/X86/mem/packet.test.opt
+                  -j "$(nproc)"
 
             - name: Run vmx_utils.test
               run: build/X86/arch/x86/vmx_utils.test.opt --gtest_output=xml:vmx_utils.test.xml
@@ -94,6 +95,9 @@ jobs:
 
             - name: Run combined_tlb.test
               run: build/X86/arch/x86/combined_tlb.test.opt --gtest_output=xml:combined_tlb.test.xml
+
+            - name: Run TLB bank tests
+              run: build/X86/arch/x86/tlb_bank.test.opt --gtest_output=xml:tlb_bank.test.xml
 
             - name: Run request.test
               run: build/X86/mem/request.test.opt --gtest_output=xml:request.test.xml
@@ -112,6 +116,7 @@ jobs:
                       paging.test.xml
                       ept.test.xml
                       combined_tlb.test.xml
+                      tlb_bank.test.xml
                       request.test.xml
                       packet.test.xml
 
@@ -139,6 +144,8 @@ jobs:
               run: python3 tests/gem5/x86_paging/run.py --transport-only --outdir m5out-paging-transport
             - name: Validate the combined translation cache and study workloads
               run: python3 tests/gem5/x86_paging/run.py --combined-only --outdir m5out-combined
+            - name: Verify split L1 and shared STLB translation
+              run: python3 tests/gem5/x86_paging/hierarchy_tests.py --outdir m5out-hierarchy
             - name: Run memory-backed EPT walker regressions
               run: python3 tests/gem5/x86_paging/run.py --ept-only --outdir m5out-ept-walker
             - name: Run native VMX operand regressions
@@ -169,6 +176,7 @@ jobs:
                       m5out-paging-transport/
                       m5out-ept-walker/
                       m5out-combined/
+                      m5out-hierarchy/manifest.json
                       m5out-vmx-operands/
                       m5out-vmx-msrs/
                       m5out-vmresume/
