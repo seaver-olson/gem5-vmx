@@ -183,6 +183,10 @@ MMU::captureContext(const RequestPtr &req, ThreadContext *tc, TLB &cache,
     context->apicBase = tc->readMiscRegNoEffect(misc_reg::ApicBase);
     context->tag = {tc->contextId(), context->cr4.pcide ?
         uint64_t(context->cr3.pcid) : 0};
+    context->slot = tc->threadId();
+    if (!FullSystem) {
+        context->tag.addressSpace = tc->getProcessPtr()->pTable->pid();
+    }
     context->generation = cache.generation(context->tag.thread);
     auto *isa = static_cast<ISA *>(tc->getIsaPtr());
     context->ept = isa->vmxState().eptConfig();
@@ -195,6 +199,8 @@ MMU::captureContext(const RequestPtr &req, ThreadContext *tc, TLB &cache,
     context->physicalBits = bits(cpuid.rax, 7, 0);
     fatal_if(context->physicalBits < 32 || context->physicalBits > 52,
              "Unsupported x86 physical address width %u", context->physicalBits);
+    context->page1G =
+        isa->cpuid->doCpuid(tc, 0x80000001, 0, cpuid) && bits(cpuid.rdx, 26);
     context->linearAddress = linear;
     context->faultAddress = faultAddress;
     context->flags = req->getFlags();
@@ -264,6 +270,68 @@ applyFinalType(const RequestPtr &req, CR0 cr0, RegVal pat, uint8_t index,
         access == EptAccess::Write);
 }
 
+CombinedTag
+bankTag(const TranslationContext &context)
+{
+    return {context.tag.thread, 0, context.tag.addressSpace, 0};
+}
+
+BankEntry
+stageMapping(const TranslationContext &context, const TlbEntry &entry)
+{
+    BankEntry result{};
+    result.tag = bankTag(context);
+    result.linearBase = entry.vaddr;
+    result.guestBase = entry.paddr;
+    result.shift = entry.logBytes;
+    result.writable = entry.writable;
+    result.user = entry.user;
+    result.noExec = entry.noExec;
+    result.guestDirty = entry.dirty;
+    result.patIndex = entry.patIndex();
+    result.global = entry.global;
+    result.uncacheable = entry.uncacheable;
+    return result;
+}
+
+TlbEntry
+stageResult(const BankEntry &entry)
+{
+    TlbEntry result;
+    result.vaddr = entry.linearBase;
+    result.paddr = entry.guestBase;
+    result.logBytes = entry.shift;
+    result.writable = entry.writable;
+    result.user = entry.user;
+    result.noExec = entry.noExec;
+    result.dirty = entry.guestDirty;
+    result.pwt = bits(entry.patIndex, 0);
+    result.pcd = bits(entry.patIndex, 1);
+    result.patBit = bits(entry.patIndex, 2);
+    result.global = entry.global;
+    result.uncacheable = entry.uncacheable;
+    return result;
+}
+
+Fault
+stagePermission(const TranslationContext &s, const BankEntry &entry)
+{
+    const bool user = s.m5reg.cpl == 3 && !(s.flags & CPL0FlagBit);
+    const bool store_check = s.flags & Request::READ_MODIFY_WRITE;
+    const bool write = s.accessMode == BaseMMU::Write || store_check;
+    const bool bad_write = !entry.writable && (user || s.cr0.wp);
+    if ((user && !entry.user) || (write && bad_write) ||
+        (s.accessMode == BaseMMU::Execute && entry.noExec)) {
+        auto mode = store_check ? BaseMMU::Write : s.accessMode;
+        if (mode == BaseMMU::Execute && !(s.cr4.pae && s.efer.nxe)) {
+            mode = BaseMMU::Read;
+        }
+        return std::make_shared<PageFault>(s.faultAddress, true, mode, user,
+                                           false);
+    }
+    return NoFault;
+}
+
 } // anonymous namespace
 
 class MMU::WalkContinuation :
@@ -279,6 +347,119 @@ class MMU::WalkContinuation :
     const TranslationContextPtr snapshot;
     const Tick start = curTick();
     bool completed = false;
+    Fault outcome;
+
+    void
+    useStage(const TlbEntry &entry)
+    {
+        if (entry.uncacheable && !snapshot->ept) {
+            req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
+        }
+        startFinal(entry.paddr |
+                       (snapshot->linearAddress & mask(entry.logBytes)),
+                   &entry);
+    }
+
+    void
+    walk()
+    {
+        if (!FullSystem) {
+            auto *table = tc->getProcessPtr()->pTable;
+            const auto *pte = table->lookup(snapshot->linearAddress);
+            if (!pte) {
+                complete(std::make_shared<PageFault>(
+                    snapshot->linearAddress, true, snapshot->accessMode, true,
+                    false));
+                return;
+            }
+            TlbEntry entry(
+                table->pid(), table->pageAlign(snapshot->linearAddress),
+                pte->paddr, pte->flags & EmulationPageTable::Uncacheable,
+                pte->flags & EmulationPageTable::ReadOnly);
+            auto mapped = stageMapping(*snapshot, entry);
+            mmu.install(cache, mapped, snapshot->slot);
+            if (Fault fault = stagePermission(*snapshot, mapped)) {
+                complete(fault);
+            } else {
+                useStage(entry);
+            }
+            return;
+        }
+
+        Walker::Result result;
+        Fault fault = cache.getWalker()->start(
+            snapshot, translation ? shared_from_this() : nullptr, &result);
+        if (fault || !translation) {
+            finish(fault, fault ? nullptr : &result);
+        }
+    }
+
+    std::optional<BankEntry>
+    probe(TLB &level, MappingKind kind)
+    {
+        const auto index = TLB::LevelStats::index(kind, snapshot->accessMode);
+        auto entry =
+            level.probe(kind, bankTag(*snapshot), snapshot->linearAddress,
+                        req->getSize(), snapshot->slot, false);
+        if (entry) {
+            ++level.levelStats.matches[index];
+        } else {
+            ++level.levelStats.misses[index];
+        }
+        return entry;
+    }
+
+    void
+    respond(TLB &level, const std::optional<BankEntry> &entry)
+    {
+        if (squashed() ||
+            snapshot->generation != cache.generation(snapshot->tag.thread)) {
+            complete(std::make_shared<ReExec>());
+            return;
+        }
+        if (entry) {
+            const auto index =
+                TLB::LevelStats::index(entry->kind, snapshot->accessMode);
+            if (Fault fault = stagePermission(*snapshot, *entry)) {
+                ++level.levelStats.denied[index];
+                complete(fault);
+                return;
+            }
+            if (FullSystem && snapshot->accessMode == BaseMMU::Write &&
+                !entry->guestDirty) {
+                ++level.levelStats.dirty[index];
+            } else {
+                level.selected(*entry, snapshot->slot, snapshot->accessMode);
+                if (&level != &cache) {
+                    mmu.promote(cache, *entry, snapshot->slot);
+                }
+                useStage(stageResult(*entry));
+                return;
+            }
+        }
+        if (&level == &cache) {
+            lookupLevel(*mmu.stlb);
+        } else {
+            walk();
+        }
+    }
+
+    void
+    lookupLevel(TLB &level)
+    {
+        ++level.levelStats.probes;
+        auto entry = probe(level, MappingKind::Native);
+        if (!translation || !level.lookupCycles) {
+            respond(level, entry);
+            return;
+        }
+        auto reply = [self = shared_from_this(), &level, entry] {
+            self->respond(level, entry);
+        };
+        mmu.schedule(
+            new EventFunctionWrapper(reply, level.name() + ".lookup", true),
+            curTick() + tc->getCpuPtr()->cyclesToTicks(level.lookupCycles));
+    }
 
   public:
     WalkContinuation(MMU &owner, TLB &target, const RequestPtr &request,
@@ -287,7 +468,6 @@ class MMU::WalkContinuation :
         : mmu(owner), cache(target), req(request), tc(context),
           translation(callback), snapshot(std::move(captured))
     {
-        assert(translation);
         ++mmu.pendingWalks;
     }
 
@@ -300,10 +480,25 @@ class MMU::WalkContinuation :
 
     bool squashed() const override
     {
-        return completed || translation->squashed();
+        return completed || (translation && translation->squashed());
     }
 
     bool done() const { return completed; }
+    Fault
+    result() const
+    {
+        return outcome;
+    }
+
+    void
+    startHierarchy()
+    {
+        if (snapshot->ept) {
+            walk();
+        } else {
+            lookupLevel(cache);
+        }
+    }
 
     void
     startFinal(Addr guestPhysical, const TlbEntry *guest)
@@ -312,6 +507,10 @@ class MMU::WalkContinuation :
         if (!snapshot->ept) {
             complete(mmu.finalizePhysical(req, snapshot->accessMode,
                 snapshot->apicBase, snapshot->tag.thread));
+            return;
+        }
+        if (!translation) {
+            complete(mmu.resolveEpt(req, *snapshot, cache, false, guest));
             return;
         }
         const auto access = finalAccess(snapshot->accessMode, snapshot->flags);
@@ -339,11 +538,14 @@ class MMU::WalkContinuation :
     {
         assert(!completed);
         completed = true;
-        if (!fault) {
+        outcome = fault;
+        if (!fault && translation && !cache.banked()) {
             ++cache.combinedStats.timingCompletions;
             cache.combinedStats.timingTicks += curTick() - start;
         }
-        translation->finish(fault, req, tc, snapshot->originalMode);
+        if (translation) {
+            translation->finish(fault, req, tc, snapshot->originalMode);
+        }
     }
 
     void finish(const Fault &fault, const Walker::Result *result) override
@@ -355,15 +557,14 @@ class MMU::WalkContinuation :
                 result->generation != cache.generation(snapshot->tag.thread)) {
                 complete(std::make_shared<ReExec>());
             } else {
-                cache.insert(result->entry.vaddr, result->entry, result->context);
-                if (result->entry.uncacheable && !snapshot->ept) {
-                    req->setFlags(Request::UNCACHEABLE |
-                                  Request::STRICT_ORDER);
+                if (!cache.banked()) {
+                    cache.insert(result->entry.vaddr, result->entry,
+                                 result->context);
+                } else if (!snapshot->ept) {
+                    mmu.install(cache, stageMapping(*snapshot, result->entry),
+                                snapshot->slot);
                 }
-                startFinal(result->entry.paddr |
-                               (snapshot->linearAddress &
-                                mask(result->entry.logBytes)),
-                           &result->entry);
+                useStage(result->entry);
             }
         } else {
             complete(fault);
@@ -682,6 +883,17 @@ MMU::translate(const RequestPtr &req,
             TlbContext context{tc->contextId(), FullSystem ?
                 (cr4.pcide ? uint64_t(cr3.pcid) : 0) :
                 tc->getProcessPtr()->pTable->pid()};
+
+            if (cache.banked() && !functional) {
+                auto snapshot = captureContext(
+                    req, tc, cache, mode, completionMode, vaddr, faultAddr);
+                auto request = std::make_shared<WalkContinuation>(
+                    *this, cache, req, tc, translation, std::move(snapshot));
+                request->startHierarchy();
+                completedInline = timing && request->done();
+                delayedResponse = timing && !completedInline;
+                return request->result();
+            }
 
             if (ept_active && !functional && cache.combined.enabled()) {
                 const auto &ept = static_cast<ISA *>(tc->getIsaPtr())

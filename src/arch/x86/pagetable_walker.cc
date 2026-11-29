@@ -436,45 +436,37 @@ Walker::WalkerState::stepWalk(PacketPtr &write)
         break;
       case LongPDP:
         DPRINTF(PageTableWalker, "Got long mode PDP entry %#016x.\n", pte);
-        nextRead = mbits(pte, 51, 12) + vaddr.longl2 * dataSize;
-        doWrite = !pte.a;
-        pte.a = 1;
-        entry.writable = entry.writable && pte.w;
-        entry.user = entry.user && pte.u;
-        if (!pte.p) {
-            doEndWalk = true;
-            fault = pageFault(pte.p);
-            break;
-        }
-        nextState = LongPD;
-        break;
+        [[fallthrough]];
       case LongPD:
-        DPRINTF(PageTableWalker, "Got long mode PD entry %#016x.\n", pte);
-        doWrite = !pte.a;
-        pte.a = 1;
-        entry.writable = entry.writable && pte.w;
-        entry.user = entry.user && pte.u;
-        if (!pte.p) {
-            doEndWalk = true;
-            fault = pageFault(pte.p);
-            break;
-        }
+          // PS selects the size at this level. Both leaves have PAT at bit 12.
+          doWrite = !pte.a;
+          pte.a = 1;
+          entry.writable = entry.writable && pte.w;
+          entry.user = entry.user && pte.u;
+          if (!pte.p) {
+              doEndWalk = true;
+              fault = pageFault(pte.p);
+              break;
+          }
         if (!pte.ps) {
-            // 4 KB page
-            entry.logBytes = 12;
-            nextRead = mbits(pte, 51, 12) + vaddr.longl1 * dataSize;
-            nextState = LongPTE;
+            if (state == LongPDP) {
+                nextRead = mbits(pte, 51, 12) + vaddr.longl2 * dataSize;
+                nextState = LongPD;
+            } else {
+                entry.logBytes = 12;
+                nextRead = mbits(pte, 51, 12) + vaddr.longl1 * dataSize;
+                nextState = LongPTE;
+            }
             break;
         } else {
-            // 2 MB page
-            entry.logBytes = 21;
-            entry.paddr = mbits(pte, 51, 21);
+            entry.logBytes = state == LongPDP ? 30 : 21;
+            entry.paddr = mbits(pte, 51, entry.logBytes);
             entry.uncacheable = uncacheable;
             entry.pwt = pte.pwt;
             entry.pcd = pte.pcd;
             entry.global = cr4.pge && pte.g;
             entry.patBit = bits(pte, 12);
-            entry.vaddr = mbits(entry.vaddr, 63, 21);
+            entry.vaddr = mbits(entry.vaddr, 63, entry.logBytes);
             doTLBInsert = true;
             doEndWalk = true;
             break;
@@ -908,8 +900,12 @@ Walker::WalkerState::reserved(PageTableEntry pte) const
         if (paging::reservedAddress(pte, physicalBits) ||
             (!enableNX && pte.nx))
             return true;
-        if (state == LongPML4 || state == LongPDP)
-            return pte.ps; // Guest 1 GiB pages are not supported.
+        if (state == LongPML4) {
+            return pte.ps;
+        }
+        if (state == LongPDP && pte.ps) {
+            return !snapshot->page1G || mbits(pte, 29, 13);
+        }
         if ((state == PAEPD || state == PAEPTE) && mbits(pte, 62, 52))
             return true;
         if ((state == LongPD || state == PAEPD) && pte.ps)

@@ -4,13 +4,16 @@ CFLAGS = -O2 -g -ffreestanding -fno-pie -fno-stack-protector -mno-red-zone -mgen
 .PHONY: all
 all: translation_study.elf vmx_operands.elf vmresume.elf ept_entry.elf vmx_transition.elf vmx_nmi.elf \
     vmx_address.elf vmx_migrate.elf vmx_msrs.elf \
-    paging.elf legacy.elf pae.elf gdb.elf se-context-1 se-context-2
+    paging.elf paging_1g.elf legacy.elf pae.elf gdb.elf se-context-1 se-context-2
 
 se-context-%: se_context.S
 	$(CC) -nostdlib -static -no-pie -DIDENTITY=$* -o $@ $<
 
 paging.elf: entry.S paging.c link.ld
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-T,link.ld -o $@ entry.S paging.c
+
+paging_1g.elf: entry.S paging.c link.ld
+	$(CC) $(CFLAGS) -DTEST_PDPE1GB -nostdlib -static -no-pie -Wl,-T,link.ld -o $@ entry.S paging.c
 
 legacy.elf: legacy.S link.ld
 	$(CC) $(CFLAGS) -nostdlib -static -no-pie -Wl,-T,link.ld -o $@ legacy.S
@@ -28,7 +31,7 @@ host_faults: host_faults.c
 clean:
 	$(RM) translation_study.elf vmx_operands.elf vmresume.elf ept_entry.elf vmx_transition.elf vmx_nmi.elf \
 	    vmx_address.elf vmx_migrate.elf vmx_msrs.elf \
-	    paging.elf legacy.elf pae.elf gdb.elf host_faults \
+	    paging.elf paging_1g.elf legacy.elf pae.elf gdb.elf host_faults \
 	    se-context-1 se-context-2
 
 vmx_operands.elf: vmx_operands.S vmx_operands.c entry.S link.ld

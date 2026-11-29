@@ -59,7 +59,7 @@ TLB::TLB(const Params &p)
       combinedHitLatency(p.combined_hit_latency),
       lookupCycles(p.lookup_cycles),
       banks(p.banks),
-      size(p.size),
+      size(banks.empty() ? p.size : 0),
       tlb(size),
       lruSeq(0),
       stats(this),

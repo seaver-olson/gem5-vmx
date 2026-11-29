@@ -1,4 +1,5 @@
 /paging.elf
+/paging_1g.elf
 /vmx_operands.elf
 /vmresume.elf
 /ept_entry.elf

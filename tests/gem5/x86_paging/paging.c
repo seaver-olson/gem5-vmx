@@ -101,6 +101,31 @@ void paging_test(void)
     cr0 |= 1ull << 16; /* CR0.WP */
     __asm__ volatile("mov %0, %%cr0" :: "r"(cr0));
 
+#ifdef TEST_PDPE1GB
+    /* A 1 GiB alias into our existing low physical RAM, including an
+     * instruction fetch in the same large page as an earlier data access. */
+    uint32_t extended_edx, leaf = 0x80000001;
+    __asm__ volatile("cpuid"
+                     : "+a"(leaf), "=d"(extended_edx)
+                     :
+                     : "rbx", "rcx");
+    mapping(0);
+    pdpt[0] = P | W | PS;
+    flush();
+    uint64_t alias = VA + (uint64_t)data;
+    if (extended_edx & (1u << 26)) {
+        check(*(volatile uint64_t *)alias == 0xc3, 220);
+        access(probe_exec, alias, NONE, 221);
+        access(probe_write, alias, NONE, 222);
+        check((pdpt[0] & (A | D)) == (A | D), 223);
+        pdpt[0] |= (1ull << 29);
+        flush();
+        access(probe_read, alias, 9, 224);
+    } else {
+        access(probe_read, alias, 9, 225);
+    }
+#endif
+
     for (int big = 0; big < 2; big++) {
         uint64_t *levels[] = {&root[1], &pdpt[0], &pd[0], &pt[0]};
         int count = big ? 3 : 4;
