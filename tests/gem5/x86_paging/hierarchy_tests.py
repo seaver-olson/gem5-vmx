@@ -141,6 +141,13 @@ def main():
             + ["--cpu", cpu, "--caches", "--guest", "paging_1g", "--page1g"],
         )
     run("smt", ["--hierarchy"], "se.py")
+    for cpu in ("atomic", "timing"):
+        for mode in ("uncached", "stage1"):
+            run(
+                f"{mode}-{cpu}",
+                PROFILE
+                + ["--cpu", cpu, "--combined-fixture", "--nested-tlb", mode],
+            )
     for pages in (65, 128):
         out, row = run(
             f"native-{pages}",

@@ -393,7 +393,12 @@ PagingTester::buildCombinedCases()
         combinedByte("cold 4KiB", Virtual, hpa, 0x90, 4, 20);
     });
     cases.emplace_back([=, this] {
-        combinedByte("repeat 4KiB", Virtual, hpa, 0x90, 0, enabled ? 0 : 4);
+        const bool stage = !tlb->banked() || mmu->cachesGuest();
+        combinedByte("repeat 4KiB", Virtual, hpa, 0x90,
+                     enabled || stage ? 0 : 4,
+                     enabled ? 0
+                     : stage ? 4
+                             : 20);
     });
     if (system->isTimingMode() && enabled && tlb->combinedHitLatency) {
         cases.emplace_back([this] {

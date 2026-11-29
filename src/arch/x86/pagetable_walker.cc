@@ -85,11 +85,15 @@ Walker::start(TranslationContextPtr context,
               std::shared_ptr<Completion> completion,
               Result *atomicResult)
 {
+    auto &traffic = context->port->traffic;
+    ++traffic.starts[PagingPort::Traffic::index(PagingStage::Guest)];
     if (!completion) {
         assert(atomicResult);
         WalkerState state(this, nullptr, std::move(context));
         state.initState();
         Fault fault = state.startWalk();
+        traffic.finished(PagingStage::Guest, !fault,
+                         dynamic_cast<ReExec *>(fault.get()));
         if (fault == NoFault)
             *atomicResult = state.result();
         return fault;
@@ -108,6 +112,8 @@ Walker::start(TranslationContextPtr context,
         currStates.push_back(newState);
         Fault fault = newState->startWalk();
         if (!newState->isTiming() || fault != NoFault) {
+            traffic.finished(PagingStage::Guest, !fault,
+                             dynamic_cast<ReExec *>(fault.get()));
             currStates.pop_front();
             delete newState;
         }
@@ -175,7 +181,7 @@ Walker::failEptTiming(WalkerState *state, PacketPtr pkt, const Fault &fault)
     for (auto *write : state->writes)
         delete write;
     state->writes.clear();
-    state->completion->finish(fault, nullptr);
+    state->finish(fault, nullptr);
     currStates.remove(state);
     delete state;
     if (!currStates.empty() && !currStates.front()->wasStarted() &&
@@ -242,6 +248,14 @@ Walker::getPort(const std::string &if_name, PortID idx)
 }
 
 void
+Walker::WalkerState::finish(const Fault &fault, const Result *result)
+{
+    snapshot->port->traffic.finished(PagingStage::Guest, !fault,
+                                     dynamic_cast<ReExec *>(fault.get()));
+    completion->finish(fault, result);
+}
+
+void
 Walker::WalkerState::initState(bool isTiming)
 {
     assert(state == Ready);
@@ -274,7 +288,7 @@ Walker::startWalkWrapper()
         DPRINTF(PageTableWalker, "Squashing table walk for address %#x\n",
             currState->snapshot->linearAddress);
 
-        currState->completion->finish(std::make_shared<ReExec>(), nullptr);
+        currState->finish(std::make_shared<ReExec>(), nullptr);
 
         // Only queued, unstarted work can retire here. A completion may
         // reenter start() and immediately issue another walk. Keep such
@@ -296,7 +310,7 @@ Walker::startWalkWrapper()
             Fault fault = currState->startWalk();
             if (fault != NoFault) {
                 currStates.pop_front();
-                currState->completion->finish(fault, nullptr);
+                currState->finish(fault, nullptr);
                 delete currState;
                 if (!currStates.empty() && !startWalkWrapperEvent.scheduled())
                     schedule(startWalkWrapperEvent, clockEdge(Cycles(1)));
@@ -820,9 +834,9 @@ Walker::WalkerState::recvPacket(PacketPtr pkt, bool cancelled)
         if (timingFault == NoFault) {
             assert(haveResult);
             const auto stageResult = result();
-            completion->finish(NoFault, &stageResult);
+            finish(NoFault, &stageResult);
         } else {
-            completion->finish(timingFault, nullptr);
+            finish(timingFault, nullptr);
         }
         return true;
     }

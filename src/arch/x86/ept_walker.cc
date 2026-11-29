@@ -68,6 +68,20 @@ struct WalkState
         result.reset();
     }
 
+    PagingStage
+    stage() const
+    {
+        return input.pagingStructure ? PagingStage::EptTable
+                                     : PagingStage::EptFinal;
+    }
+
+    void
+    counted(PagingPort &port) const
+    {
+        port.traffic.finished(stage(), result->status == WalkStatus::Mapping,
+                              result->status == WalkStatus::Cancelled);
+    }
+
     bool done() const { return result.has_value() && !update; }
 
     void cancel()
@@ -202,6 +216,7 @@ struct TimingWalk : std::enable_shared_from_this<TimingWalk>
         if (!valid())
             state.cancel();
         if (state.done()) {
+            state.counted(port);
             auto done = std::move(completion);
             done(*state.result);
             return;
@@ -211,7 +226,7 @@ struct TimingWalk : std::enable_shared_from_this<TimingWalk>
             [self = shared_from_this()](PacketPtr packet, bool cancelled) {
                 self->receive(packet, cancelled);
             },
-            {}, PagingStage::Ept);
+            {}, state.stage());
     }
 
     void
@@ -267,12 +282,14 @@ walkAtomic(PagingPort &port, RequestorID requestor, const LookupInput &input,
            unsigned hostPhysicalBits, uint64_t capability)
 {
     WalkState state(input, hostPhysicalBits, capability);
+    ++port.traffic.starts[PagingPort::Traffic::index(state.stage())];
     Tick latency = 0;
     while (!state.done()) {
         auto packet = state.nextPacket(requestor);
-        latency += port.sendAtomic(packet.get(), {}, PagingStage::Ept);
+        latency += port.sendAtomic(packet.get(), {}, state.stage());
         state.consume(*packet);
     }
+    state.counted(port);
     return {*state.result, latency};
 }
 
@@ -299,6 +316,7 @@ walkTiming(PagingPort &port, RequestorID requestor, const LookupInput &input,
     panic_if(!valid || !completion, "EPT timing lookup requires callbacks");
     auto walk = std::make_shared<TimingWalk>(port, requestor, input,
         hostPhysicalBits, capability, std::move(valid), std::move(completion));
+    ++port.traffic.starts[PagingPort::Traffic::index(walk->state.stage())];
     walk->advance();
 }
 

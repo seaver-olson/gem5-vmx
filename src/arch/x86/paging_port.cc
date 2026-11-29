@@ -28,15 +28,43 @@ PagingPort::Traffic::Traffic(statistics::Group *parent)
       ADD_STAT(eptUpdates, statistics::units::Count::get(),
                "EPT A/D update requests"),
       ADD_STAT(retries, statistics::units::Count::get(),
-               "Rejected descriptor sends")
-{}
+               "Rejected descriptor sends"),
+      ADD_STAT(starts, statistics::units::Count::get(), "Walk requests"),
+      ADD_STAT(successes, statistics::units::Count::get(), "Successful walks"),
+      ADD_STAT(faults, statistics::units::Count::get(), "Walk faults"),
+      ADD_STAT(cancellations, statistics::units::Count::get(),
+               "Cancelled walks"),
+      ADD_STAT(reads, statistics::units::Count::get(), "Accepted reads"),
+      ADD_STAT(updates, statistics::units::Count::get(),
+               "Accepted A/D updates"),
+      ADD_STAT(rejected, statistics::units::Count::get(), "Rejected sends")
+{
+    for (auto *v : {&starts, &successes, &faults, &cancellations, &reads,
+                    &updates, &rejected}) {
+        v->init(3);
+        v->subname(0, "guest");
+        v->subname(1, "eptTable");
+        v->subname(2, "eptFinal");
+    }
+}
+
+void
+PagingPort::Traffic::finished(PagingStage stage, bool success, bool cancelled)
+{
+    auto &counter = success ? successes : cancelled ? cancellations : faults;
+    ++counter[index(stage)];
+}
 
 void
 PagingPort::Traffic::accepted(PagingStage stage, bool update)
 {
+    if (stage == PagingStage::Other) {
+        return;
+    }
+    ++(update ? updates : reads)[index(stage)];
     if (stage == PagingStage::Guest) {
         ++(update ? guestUpdates : guestReads);
-    } else if (stage == PagingStage::Ept) {
+    } else {
         ++(update ? eptUpdates : eptReads);
     }
 }
@@ -111,6 +139,7 @@ PagingPort::RequestQueue::sendTiming(PacketPtr packet)
     if (!port.sendTimingReq(packet)) {
         if (stage != PagingStage::Other) {
             ++port.traffic.retries;
+            ++port.traffic.rejected[Traffic::index(stage)];
         }
         return false;
     }
