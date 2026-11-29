@@ -36,8 +36,14 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from m5.objects.BaseMMU import BaseMMU
-from m5.objects.X86TLB import X86TLB
-from m5.params import Param
+from m5.objects.X86TLB import (
+    X86TLB,
+    X86TLBBank,
+)
+from m5.params import (
+    NULL,
+    Param,
+)
 from m5.proxy import Parent
 
 
@@ -48,6 +54,64 @@ class X86MMU(BaseMMU):
     system = Param.System(Parent.any, "System owning physical address spaces")
     itb = X86TLB(entry_type="instruction")
     dtb = X86TLB(entry_type="data")
+
+    stlb = Param.X86TLB(NULL, "Core-shared second-level TLB")
+    fill_policy = Param.String("eager", "eager or stlb_first")
+    inclusion = Param.String("independent", "independent or inclusive")
+
+    def configureHierarchy(
+        self,
+        threads=1,
+        timing="geometry",
+        cycles=None,
+        replacement="lru",
+        indexing="vpn",
+        seed=1,
+        fill="eager",
+        inclusion="independent",
+    ):
+        """Install the split L1 and shared Skylake-client STLB on one MMU."""
+        delays = {"geometry": (0, 0, 0), "illustrative": (1, 1, 8)}[timing]
+        if cycles is not None:
+            if len(cycles) != 3 or any(x < 0 for x in cycles):
+                raise ValueError("expected three nonnegative lookup latencies")
+            delays = cycles
+
+        def bank(sets, ways, shifts, sharing="fixed"):
+            return X86TLBBank(
+                sets=sets,
+                ways=ways,
+                page_shifts=shifts,
+                sharing=sharing,
+                threads=threads,
+                replacement=replacement,
+                indexing=indexing,
+                seed=seed,
+            )
+
+        self.fill_policy = fill
+        self.inclusion = inclusion
+        self.stlb = X86TLB(
+            entry_type="unified",
+            banks=[bank(128, 12, [12, 21, 22]), bank(4, 4, [30])],
+            walker=NULL,
+            lookup_cycles=delays[2],
+        )
+        self.itb = X86TLB(
+            entry_type="instruction",
+            banks=[
+                bank(16, 8, [12], "dynamic"),
+                bank(1, 8, [21, 22], "private"),
+            ],
+            next_level=self.stlb,
+            lookup_cycles=delays[0],
+        )
+        self.dtb = X86TLB(
+            entry_type="data",
+            banks=[bank(16, 4, [12]), bank(8, 4, [21, 22]), bank(1, 4, [30])],
+            next_level=self.stlb,
+            lookup_cycles=delays[1],
+        )
 
     @classmethod
     def walkerPorts(cls):

@@ -62,6 +62,11 @@ class MMU : public BaseMMU
 {
   private:
     AddrRange m5opRange;
+    TLB *const stlb;
+    const bool eager, inclusive;
+    void install(TLB &l1, const BankEntry &entry, unsigned thread);
+    void promote(TLB &l1, const BankEntry &entry, unsigned thread);
+
     unsigned pendingWalks = 0;
     class WalkContinuation;
 
@@ -88,6 +93,9 @@ class MMU : public BaseMMU
   public:
     MMU(const X86MMUParams &p);
 
+    void init() override;
+    void demapPage(Addr address, uint64_t asn) override;
+    void takeOverFrom(BaseMMU *old) override;
     DrainState drain() override;
     Fault translateAtomic(const RequestPtr &req, ThreadContext *tc,
                           Mode mode) override;
@@ -104,6 +112,9 @@ class MMU : public BaseMMU
         static_cast<TLB*>(itb)->flushNonGlobal();
         if (dtb != itb)
             static_cast<TLB*>(dtb)->flushNonGlobal();
+        if (stlb) {
+            stlb->flushNonGlobal();
+        }
     }
 
     void
@@ -115,6 +126,9 @@ class MMU : public BaseMMU
         static_cast<TLB*>(itb)->invalidatePage(address, context);
         if (dtb != itb)
             static_cast<TLB*>(dtb)->invalidatePage(address, context);
+        if (stlb) {
+            stlb->invalidatePage(address, context);
+        }
     }
 
     using BaseMMU::translateFunctional;

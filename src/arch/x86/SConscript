@@ -75,6 +75,7 @@ Source('tlb.cc', tags=['x86 isa'])
 Source('types.cc', tags=['x86 isa'])
 Source('utility.cc', tags=['x86 isa'])
 
+GTest('tlb_bank.test', 'tlb_bank.test.cc')
 GTest('combined_tlb.test', 'combined_tlb.test.cc')
 GTest('paging.test', 'paging.test.cc', '../../sim/cur_tick.cc')
 GTest('ept.test', 'ept.test.cc')
@@ -110,7 +111,7 @@ SimObject(
 )
 SimObject(
     'X86TLB.py',
-    sim_objects=['X86PagetableWalker', 'X86TLB'],
+    sim_objects=['X86PagetableWalker', 'X86TLBBank', 'X86TLB'],
     tags=['x86 isa']
 )
 

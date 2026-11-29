@@ -111,7 +111,7 @@ class BaseMMU : public SimObject
 
     virtual void reset();
 
-    void demapPage(Addr vaddr, uint64_t asn);
+    virtual void demapPage(Addr vaddr, uint64_t asn);
 
     virtual Fault
     translateAtomic(const RequestPtr &req, ThreadContext *tc,

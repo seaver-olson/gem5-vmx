@@ -67,8 +67,100 @@ namespace gem5
 namespace X86ISA {
 
 MMU::MMU(const X86MMUParams &p)
-    : BaseMMU(p), m5opRange(p.system->m5opRange())
-{}
+    : BaseMMU(p),
+      m5opRange(p.system->m5opRange()),
+      stlb(p.stlb),
+      eager(p.fill_policy == "eager"),
+      inclusive(p.inclusion == "inclusive")
+{
+    fatal_if(!eager && p.fill_policy != "stlb_first",
+             "Unknown TLB fill policy");
+    fatal_if(!inclusive && p.inclusion != "independent",
+             "Unknown TLB inclusion policy");
+}
+
+void
+MMU::init()
+{
+    auto *i = static_cast<TLB *>(itb);
+    auto *d = static_cast<TLB *>(dtb);
+    fatal_if(!i->getWalker() || !d->getWalker(), "L1 TLB needs a walker");
+    fatal_if(i->nextLevel() != stlb || d->nextLevel() != stlb ||
+                 i->banked() != bool(stlb) || d->banked() != bool(stlb),
+             "Both banked x86 L1 TLBs must use the core's shared STLB");
+    fatal_if(stlb && (i == d || stlb == i || stlb == d || !stlb->banked() ||
+                      stlb->nextLevel() || stlb->getWalker()),
+             "Expected separate L1 TLBs and one terminal, walkerless STLB");
+    if (stlb) {
+        fatal_if(
+            i->type() != TypeTLB::instruction || d->type() != TypeTLB::data ||
+                stlb->type() != TypeTLB::unified ||
+                i->getWalker() == d->getWalker(),
+            "Expected private instruction and data walkers and unified STLB");
+        for (auto *level : {i, d, stlb}) {
+            level->attach(this);
+        }
+    }
+    BaseMMU::init();
+}
+
+void
+MMU::demapPage(Addr va, uint64_t asn)
+{
+    itb->demapPage(va, asn);
+    if (dtb != itb) {
+        dtb->demapPage(va, asn);
+    }
+    if (stlb) {
+        stlb->demapPage(va, asn);
+    }
+}
+
+void
+MMU::takeOverFrom(BaseMMU *old)
+{
+    BaseMMU::takeOverFrom(old);
+    if (stlb) {
+        stlb->flushAll();
+    }
+}
+
+void
+MMU::install(TLB &l1, const BankEntry &entry, unsigned thread)
+{
+    auto victim = stlb->fill(entry, thread);
+    if (inclusive && victim) {
+        for (auto *child : {itb, dtb}) {
+            auto *tlb = static_cast<TLB *>(child);
+            tlb->levelStats.backInvalidations += tlb->invalidateBanks(
+                [&](const auto &e) { return e.sameMapping(*victim); });
+        }
+    }
+    if (eager && (!inclusive || stlb->supports(entry.shift))) {
+        l1.fill(entry, thread);
+    }
+}
+
+void
+MMU::promote(TLB &l1, const BankEntry &entry, unsigned thread)
+{
+    if (!l1.supports(entry.shift)) {
+        return;
+    }
+    // Another request can evict the parent while its response is in flight.
+    if (inclusive) {
+        auto parent = stlb->probe(entry.kind, entry.tag, entry.linearBase, 1,
+                                  thread, false);
+        if (!parent || !parent->sameMapping(entry) ||
+            parent->residency != entry.residency) {
+            return;
+        }
+        l1.fill(*parent, thread);
+    } else {
+        l1.fill(entry, thread);
+    }
+    ++l1.levelStats.promotions;
+}
 
 DrainState
 MMU::drain()

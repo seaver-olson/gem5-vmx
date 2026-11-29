@@ -38,13 +38,14 @@
 #ifndef __ARCH_X86_TLB_HH__
 #define __ARCH_X86_TLB_HH__
 
+#include <functional>
 #include <list>
 #include <map>
 #include <vector>
 
 #include "arch/generic/tlb.hh"
-#include "arch/x86/combined_tlb.hh"
 #include "arch/x86/pagetable.hh"
+#include "arch/x86/tlb_bank.hh"
 #include "base/trie.hh"
 #include "mem/request.hh"
 #include "params/X86TLB.hh"
@@ -58,6 +59,7 @@ class ThreadContext;
 namespace X86ISA
 {
     class Walker;
+    class TlbBank;
 
     class TLB : public BaseTLB
     {
@@ -67,6 +69,7 @@ namespace X86ISA
         typedef std::list<TlbEntry *> EntryList;
 
         uint32_t configAddress;
+        const BaseMMU *owner = nullptr;
 
       public:
 
@@ -74,6 +77,25 @@ namespace X86ISA
         TLB(const Params &p);
         CombinedTLB combined;
         const Cycles combinedHitLatency;
+        const Cycles lookupCycles;
+        void attach(const BaseMMU *mmu);
+        const std::vector<TlbBank *> banks;
+
+        bool
+        banked() const
+        {
+            return !banks.empty();
+        }
+        std::optional<BankEntry> probe(MappingKind kind,
+                                       const CombinedTag &tag, Addr va,
+                                       unsigned bytes, unsigned thread,
+                                       bool touch = true);
+        bool supports(unsigned shift) const;
+        void selected(const BankEntry &entry, unsigned thread,
+                      BaseMMU::Mode mode);
+        std::optional<BankEntry> fill(const BankEntry &entry, unsigned thread);
+        unsigned
+        invalidateBanks(const std::function<bool(const BankEntry &)> &matches);
 
         void takeOverFrom(BaseTLB *otlb) override { flushAll(); }
 
@@ -141,6 +163,20 @@ namespace X86ISA
             void hit(BaseMMU::Mode mode);
         } combinedStats;
 
+        struct LevelStats : public statistics::Group
+        {
+            explicit LevelStats(statistics::Group *parent);
+            statistics::Scalar probes, fills, evictions, promotions;
+            statistics::Scalar backInvalidations, invalidations;
+            statistics::Vector matches, hits, misses, denied, dirty,
+                superseded;
+            static unsigned
+            index(MappingKind kind, BaseMMU::Mode mode)
+            {
+                return unsigned(kind) * 3 + unsigned(mode);
+            }
+        } levelStats;
+
         void recordAccess(BaseMMU::Mode mode);
         void recordMiss(BaseMMU::Mode mode);
         // Replacement does not invalidate other accepted walks.
@@ -191,8 +227,7 @@ namespace X86ISA
          * migrating port connections during a CPU takeOverFrom()
          * call. For architectures that do not have a table walker,
          * NULL is returned, hence the use of a pointer rather than a
-         * reference. For X86 this method will always return a valid
-         * port pointer.
+         * reference. A shared STLB has no walker port of its own.
          *
          * @return A pointer to the walker port
          */

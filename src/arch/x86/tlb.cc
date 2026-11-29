@@ -37,8 +37,11 @@
 
 #include "arch/x86/tlb.hh"
 
+#include <set>
+
 #include "arch/x86/mmu.hh"
 #include "arch/x86/pagetable_walker.hh"
+#include "arch/x86/tlb_bank_config.hh"
 #include "base/trace.hh"
 #include "cpu/thread_context.hh"
 #include "debug/TLB.hh"
@@ -54,17 +57,30 @@ TLB::TLB(const Params &p)
       configAddress(0),
       combined(p.combined_entries),
       combinedHitLatency(p.combined_hit_latency),
+      lookupCycles(p.lookup_cycles),
+      banks(p.banks),
       size(p.size),
       tlb(size),
       lruSeq(0),
       stats(this),
-      combinedStats(this)
+      combinedStats(this),
+      levelStats(this)
 {
-    if (!size)
+    if (!size && !banked()) {
         fatal("TLBs must have a non-zero size.\n");
+    }
 
-    fatal_if(nextLevel(), "The x86 backend does not support multi-level "
-                          "TLBs.\n");
+    fatal_if(!banked() && nextLevel(), "Unbanked x86 TLB has a next level");
+    fatal_if(banked() && (p.combined_entries || p.combined_hit_latency),
+             "Legacy combined capacity/latency cannot augment a banked TLB");
+    std::set<unsigned> shifts;
+    for (auto *bank : banks) {
+        bank->attach(this);
+        for (unsigned shift : bank->store.shifts) {
+            fatal_if(!shifts.insert(shift).second,
+                     "Overlapping page-size banks in %s", name());
+        }
+    }
 
     for (int x = 0; x < size; x++) {
         tlb[x].trieHandle = NULL;
@@ -72,7 +88,149 @@ TLB::TLB(const Params &p)
     }
 
     walker = p.walker;
-    walker->setTLB(this);
+    if (walker) {
+        walker->setTLB(this);
+    }
+}
+
+namespace
+{
+
+template <class Policy>
+Policy
+bankPolicy(const std::map<std::string, Policy> &options,
+           const std::string &selected)
+{
+    auto it = options.find(selected);
+    fatal_if(it == options.end(), "Unknown x86 TLB bank policy %s", selected);
+    return it->second;
+}
+
+} // anonymous namespace
+
+TlbBank::TlbBank(const X86TLBBankParams &p)
+    : SimObject(p),
+      store(
+          p.sets, p.ways, p.threads,
+          bankPolicy<BankSharing>({{"dynamic", BankSharing::Dynamic},
+                                   {"fixed", BankSharing::Fixed},
+                                   {"private", BankSharing::Private}},
+                                  p.sharing),
+          bankPolicy<BankIndex>(
+              {{"vpn", BankIndex::Vpn}, {"xor", BankIndex::Xor}}, p.indexing),
+          bankPolicy<BankReplacement>({{"lru", BankReplacement::Lru},
+                                       {"fifo", BankReplacement::Fifo},
+                                       {"random", BankReplacement::Random}},
+                                      p.replacement),
+          p.seed, p.page_shifts)
+{
+    fatal_if(p.page_shifts.empty(), "TLB bank must serve a page size");
+    for (unsigned shift : p.page_shifts) {
+        fatal_if(shift != 12 && shift != 21 && shift != 22 && shift != 30,
+                 "Unsupported x86 TLB page shift %u", shift);
+    }
+}
+
+TLB::LevelStats::LevelStats(statistics::Group *parent)
+    : statistics::Group(parent, "hierarchy"),
+      ADD_STAT(probes, statistics::units::Count::get(), "Physical probes"),
+      ADD_STAT(fills, statistics::units::Count::get(), "Bank installations"),
+      ADD_STAT(evictions, statistics::units::Count::get(),
+               "Capacity evictions"),
+      ADD_STAT(promotions, statistics::units::Count::get(),
+               "STLB to L1 fills"),
+      ADD_STAT(backInvalidations, statistics::units::Count::get(),
+               "L1 entries dropped on inclusive STLB replacement"),
+      ADD_STAT(invalidations, statistics::units::Count::get(),
+               "Entries removed by architectural invalidation"),
+      ADD_STAT(matches, statistics::units::Count::get(),
+               "Covering tag matches"),
+      ADD_STAT(hits, statistics::units::Count::get(),
+               "Selected usable entries"),
+      ADD_STAT(misses, statistics::units::Count::get(), "No matching tag"),
+      ADD_STAT(denied, statistics::units::Count::get(),
+               "Permission fallbacks"),
+      ADD_STAT(dirty, statistics::units::Count::get(), "Dirty-bit fallbacks"),
+      ADD_STAT(superseded, statistics::units::Count::get(),
+               "Usable stage-one matches superseded by a final hit")
+{
+    for (auto *stat :
+         {&matches, &hits, &misses, &denied, &dirty, &superseded}) {
+        stat->init(9);
+        unsigned i = 0;
+        for (const std::string kind : {"native", "guest", "combined"}) {
+            for (const auto *access : {"Read", "Write", "Fetch"}) {
+                stat->subname(i++, kind + access);
+            }
+        }
+    }
+}
+
+std::optional<BankEntry>
+TLB::probe(MappingKind kind, const CombinedTag &tag, Addr va, unsigned bytes,
+           unsigned thread, bool touch)
+{
+    for (auto *bank : banks) {
+        if (auto hit =
+                bank->store.lookup(kind, tag, va, bytes, thread, touch)) {
+            return hit;
+        }
+    }
+    return {};
+}
+
+void
+TLB::attach(const BaseMMU *mmu)
+{
+    fatal_if(owner && owner != mmu, "TLB level used by multiple MMUs");
+    owner = mmu;
+}
+
+void
+TLB::selected(const BankEntry &entry, unsigned thread, BaseMMU::Mode mode)
+{
+    ++levelStats.hits[LevelStats::index(entry.kind, mode)];
+    for (auto *bank : banks) {
+        if (bank->store.supports(entry.shift)) {
+            bank->store.touch(entry, thread);
+            return;
+        }
+    }
+}
+
+bool
+TLB::supports(unsigned shift) const
+{
+    return std::any_of(banks.begin(), banks.end(), [shift](const auto *bank) {
+        return bank->store.supports(shift);
+    });
+}
+
+std::optional<BankEntry>
+TLB::fill(const BankEntry &entry, unsigned thread)
+{
+    for (auto *bank : banks) {
+        if (bank->store.supports(entry.shift)) {
+            ++levelStats.fills;
+            bool refresh = false;
+            auto victim = bank->store.insert(entry, thread, &refresh);
+            if (victim && !refresh) {
+                ++levelStats.evictions;
+            }
+            return victim;
+        }
+    }
+    return {};
+}
+
+unsigned
+TLB::invalidateBanks(const std::function<bool(const BankEntry &)> &matches)
+{
+    unsigned removed = 0;
+    for (auto *bank : banks) {
+        removed += bank->store.invalidate(matches);
+    }
+    return removed;
 }
 
 TLB::CombinedStats::CombinedStats(statistics::Group *parent)
@@ -227,6 +385,8 @@ TLB::flushAll()
 {
     ++invalidationGeneration;
     combined.clear();
+    levelStats.invalidations +=
+        invalidateBanks([](const auto &) { return true; });
     DPRINTF(TLB, "Invalidating all entries.\n");
     for (unsigned i = 0; i < size; i++) {
         if (tlb[i].trieHandle) {
@@ -248,6 +408,9 @@ TLB::flushNonGlobal()
 {
     ++invalidationGeneration;
     combined.clear();
+    levelStats.invalidations += invalidateBanks([](const auto &entry) {
+        return entry.kind != MappingKind::Native || !entry.global;
+    });
     DPRINTF(TLB, "Invalidating all non global entries.\n");
     for (unsigned i = 0; i < size; i++) {
         if (tlb[i].trieHandle && !tlb[i].global) {
@@ -263,6 +426,9 @@ TLB::demapPage(Addr va, uint64_t asn)
 {
     ++invalidationGeneration;
     combined.clear();
+    levelStats.invalidations += invalidateBanks([=](const auto &entry) {
+        return (entry.global || entry.tag.pcid == asn) && entry.covers(va, 1);
+    });
     // INVLPG also invalidates any global translation for the address.
     for (auto &entry : tlb) {
         if (entry.trieHandle && (entry.context.addressSpace == asn || entry.global) &&
@@ -281,6 +447,12 @@ TLB::invalidatePage(Addr va, TlbContext context)
     // they do not make other threads' outstanding walks obsolete.
     ++threadGenerations[context.thread];
     combined.invalidateThread(context.thread);
+    levelStats.invalidations += invalidateBanks([=](const auto &entry) {
+        return entry.tag.thread == context.thread &&
+               (entry.kind != MappingKind::Native || entry.global ||
+                entry.tag.pcid == context.addressSpace) &&
+               entry.covers(va, 1);
+    });
     for (auto &entry : tlb) {
         if (entry.trieHandle && entry.context.thread == context.thread &&
             (entry.context.addressSpace == context.addressSpace || entry.global) &&
@@ -366,7 +538,7 @@ TLB::unserialize(CheckpointIn &cp)
 Port *
 TLB::getTableWalkerPort()
 {
-    return &walker->getPort("port");
+    return walker ? &walker->getPort("port") : nullptr;
 }
 
 } // namespace X86ISA

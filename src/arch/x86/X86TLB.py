@@ -37,6 +37,7 @@ from m5.objects.BaseTLB import BaseTLB
 from m5.objects.ClockedObject import ClockedObject
 from m5.params import *
 from m5.proxy import *
+from m5.SimObject import SimObject
 
 
 class X86PagetableWalker(ClockedObject):
@@ -51,12 +52,29 @@ class X86PagetableWalker(ClockedObject):
     )
 
 
+class X86TLBBank(SimObject):
+    type = "X86TLBBank"
+    cxx_class = "gem5::X86ISA::TlbBank"
+    cxx_header = "arch/x86/tlb_bank_config.hh"
+
+    sets = Param.Unsigned("Power-of-two set count per bank")
+    ways = Param.Unsigned("Associativity, including all mapping kinds")
+    page_shifts = VectorParam.Unsigned("Supported page sizes in log2 bytes")
+    threads = Param.Unsigned(1, "Configured logical threads on this core")
+    sharing = Param.String("fixed", "dynamic, fixed ways, or private copies")
+    indexing = Param.String("vpn", "vpn or xor-folded VPN")
+    replacement = Param.String("lru", "lru, fifo, or random")
+    seed = Param.UInt64(1, "Random replacement seed")
+
+
 class X86TLB(BaseTLB):
     type = "X86TLB"
     cxx_class = "gem5::X86ISA::TLB"
     cxx_header = "arch/x86/tlb.hh"
 
-    size = Param.Unsigned(64, "TLB size")
+    banks = VectorParam.X86TLBBank([], "Page-size banks for this level")
+    lookup_cycles = Param.Cycles(0, "Per-probe timing-mode CPU cycles")
+    size = Param.Unsigned(64, "Legacy single-level TLB entries")
     combined_entries = Param.Unsigned(0, "Final guest/EPT translations")
     combined_hit_latency = Param.Cycles(
         0, "Extra CPU cycles for a usable combined hit in timing mode"
