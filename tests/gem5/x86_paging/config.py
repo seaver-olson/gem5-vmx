@@ -148,7 +148,17 @@ parser.add_argument(
     help="Run standalone EPT walker tests in all memory modes",
 )
 parser.add_argument(
-    "--nested-tlb", choices=["uncached", "stage1"], default="uncached"
+    "--nested-tlb",
+    choices=["uncached", "stage1", "combined", "hybrid"],
+    default="combined",
+)
+parser.add_argument(
+    "--tlb-bank",
+    nargs=3,
+    action="append",
+    default=[],
+    metavar=("BANK", "SETS", "WAYS"),
+    help="Override a bank (itb4k, itbLarge, dtb4k, dtbLarge, dtb1g, stlbCommon, stlb1g)",
 )
 args = parser.parse_args()
 if args.combined_hit_cycles < 0:
@@ -280,7 +290,40 @@ def configure_tlb(cpu):
             inclusion=args.tlb_inclusion,
             nested=args.nested_tlb,
         )
+        banks = dict(
+            zip(
+                (
+                    "itb4k",
+                    "itbLarge",
+                    "dtb4k",
+                    "dtbLarge",
+                    "dtb1g",
+                    "stlbCommon",
+                    "stlb1g",
+                ),
+                [*cpu.mmu.itb.banks, *cpu.mmu.dtb.banks, *cpu.mmu.stlb.banks],
+            )
+        )
+        for name, sets, ways in args.tlb_bank:
+            if name not in banks:
+                parser.error(f"unknown TLB bank {name}")
+            banks[name].sets = int(sets)
+            banks[name].ways = int(ways)
     else:
+        if (
+            args.tlb_bank
+            or args.tlb_cycles
+            or args.tlb_timing != "geometry"
+            or args.tlb_replacement != "lru"
+            or args.tlb_index != "vpn"
+            or args.tlb_seed != 1
+            or args.tlb_fill != "eager"
+            or args.tlb_inclusion != "independent"
+            or args.nested_tlb != "combined"
+        ):
+            parser.error(
+                "hierarchy parameters require --tlb-profile skylake-client"
+            )
         # The original fixture deliberately checks a shared I/D TLB.
         cpu.mmu.dtb.size = args.guest_entries
         cpu.mmu.dtb.combined_entries = args.combined_entries
