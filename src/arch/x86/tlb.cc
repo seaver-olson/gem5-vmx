@@ -250,6 +250,10 @@ TLB::CombinedStats::CombinedStats(statistics::Group *parent)
                "Capacity evictions"),
       ADD_STAT(timingCompletions, statistics::units::Count::get(),
                "Successful timing translations involving a walk"),
+      ADD_STAT(readTimingCompletions, statistics::units::Count::get(),
+               "Successful data-read timing translations involving a walk"),
+      ADD_STAT(userEptReads, statistics::units::Count::get(),
+               "CPL3 data-read translation probes with EPT active"),
       ADD_STAT(
           timingTicks, statistics::units::Tick::get(),
           "Total latency of successful timing translations involving a walk")

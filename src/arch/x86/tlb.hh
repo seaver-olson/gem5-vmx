@@ -159,7 +159,9 @@ namespace X86ISA
             explicit CombinedStats(statistics::Group *parent);
             statistics::Scalar readHits, writeHits, executeHits, misses;
             statistics::Scalar permissionFallbacks, dirtyFallbacks, evictions;
-            statistics::Scalar timingCompletions, timingTicks;
+            statistics::Scalar timingCompletions, readTimingCompletions;
+            statistics::Scalar userEptReads;
+            statistics::Scalar timingTicks;
             void hit(BaseMMU::Mode mode);
         } combinedStats;
 

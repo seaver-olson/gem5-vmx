@@ -356,6 +356,7 @@ class MMU::WalkContinuation :
     const TranslationContextPtr snapshot;
     const Tick start = curTick();
     bool completed = false;
+    bool walked = false;
     Fault outcome;
 
     void
@@ -395,6 +396,7 @@ class MMU::WalkContinuation :
             return;
         }
 
+        walked = true;
         Walker::Result result;
         Fault fault = cache.getWalker()->start(
             snapshot, translation ? shared_from_this() : nullptr, &result);
@@ -592,6 +594,7 @@ class MMU::WalkContinuation :
             *snapshot, guest, cache.combined.enabled() || mmu.cachesFinal());
         const ept::LookupInput input(guestPhysical, access, *snapshot->ept,
                                      false, snapshot->cr0.cd);
+        walked = true;
         ept::walkTiming(
             *snapshot->port, req->requestorId(), input, snapshot->physicalBits,
             snapshot->eptCapabilities,
@@ -613,9 +616,14 @@ class MMU::WalkContinuation :
         assert(!completed);
         completed = true;
         outcome = fault;
-        if (!fault && translation && !cache.banked()) {
-            ++cache.combinedStats.timingCompletions;
-            cache.combinedStats.timingTicks += curTick() - start;
+        if (!fault && translation && (walked || !cache.banked())) {
+            if (snapshot->originalMode == BaseMMU::Read) {
+                ++cache.combinedStats.readTimingCompletions;
+            }
+            if (!cache.banked()) {
+                ++cache.combinedStats.timingCompletions;
+                cache.combinedStats.timingTicks += curTick() - start;
+            }
         }
         if (translation) {
             translation->finish(fault, req, tc, snapshot->originalMode);
@@ -957,6 +965,11 @@ MMU::translate(const RequestPtr &req,
             TlbContext context{tc->contextId(), FullSystem ?
                 (cr4.pcide ? uint64_t(cr3.pcid) : 0) :
                 tc->getProcessPtr()->pTable->pid()};
+
+            if (ept_active && !functional && mode == BaseMMU::Read &&
+                m5Reg.cpl == 3 && !(flags & CPL0FlagBit)) {
+                ++cache.combinedStats.userEptReads;
+            }
 
             if (cache.banked() && !functional) {
                 auto snapshot = captureContext(
