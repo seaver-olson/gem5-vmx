@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Seaver Olson
+obj-m := neil_vmx.o
+neil_vmx-y := vmx_demo.o payload.o

@@ -1,0 +1,202 @@
+--- a/config.py
++++ b/config.py
+@@ -56,7 +56,7 @@
+     "--page1g", action="store_true", help="Advertise CPUID PDPE1GB"
+ )
+ parser.add_argument("--combined-fixture", action="store_true")
+-parser.add_argument("--benchmark-pages", type=int, metavar="1..128")
++parser.add_argument("--benchmark-pages", type=int, metavar="1..2048")
+ parser.add_argument("--benchmark-native", action="store_true")
+ parser.add_argument(
+     "--direct-walker",
+@@ -160,13 +160,14 @@
+     metavar=("BANK", "SETS", "WAYS"),
+     help="Override a bank (itb4k, itbLarge, dtb4k, dtbLarge, dtb1g, stlbCommon, stlb1g)",
+ )
++parser.add_argument("--sweep-large-guest", action="store_true")
+ args = parser.parse_args()
+ if args.combined_hit_cycles < 0:
+     parser.error("--combined-hit-cycles must be nonnegative")
+ if args.combined_entries < 0 or args.guest_entries < 1:
+     parser.error("invalid TLB capacity")
+-if args.benchmark_pages is not None and not 1 <= args.benchmark_pages <= 128:
+-    parser.error("--benchmark-pages must be between 1 and 128")
++if args.benchmark_pages is not None and not 1 <= args.benchmark_pages <= 2048:
++    parser.error("--benchmark-pages must be between 1 and 2048")
+ if args.benchmark_native and not args.benchmark_pages:
+     parser.error("--benchmark-native requires --benchmark-pages")
+ if args.benchmark_pages and args.guest != "translation_study":
+@@ -400,6 +401,8 @@
+ input_file = Path(m5.options.outdir) / "functional-input.bin"
+ if args.guest == "translation_study":
+     arm = (1 if args.benchmark_native else 2) if args.benchmark_pages else 0
++    if args.sweep_large_guest:
++        arm |= 256
+     input_file.write_bytes(struct.pack("<QQ", arm, args.benchmark_pages or 0))
+ else:
+     input_file.write_bytes(bytes.fromhex("0011223344556677"))
+@@ -432,7 +435,7 @@
+         raise RuntimeError(f"Unexpected pre-switch exit: {event.getCause()}")
+     m5.switchCpus(system, [(system.cpu, system.switch_cpu)])
+ # Each exit reports a test ID in its code. Zero is a complete pass.
+-event = m5.simulate(10_000_000_000)
++event = m5.simulate(120_000_000_000)
+ if args.benchmark_pages:
+     if event.getCause() != "m5_exit instruction encountered":
+         raise RuntimeError(f"Missing start marker: {event.getCause()}")
+@@ -440,13 +443,13 @@
+     system.cpu.flushTLBs()  # This harness has one participating CPU.
+     m5.stats.reset()
+     start = m5.curTick()
+-    event = m5.simulate(10_000_000_000)
++    event = m5.simulate(120_000_000_000)
+     if event.getCause() != "m5_exit instruction encountered":
+         raise RuntimeError(f"Missing end marker: {event.getCause()}")
+     m5.drain()
+     print(f"TRANSLATION ROI ticks={m5.curTick() - start}")
+     m5.stats.dump()
+-    event = m5.simulate(10_000_000_000)
++    event = m5.simulate(120_000_000_000)
+ if (
+     args.guest == "vmx_transition"
+     or (args.guest == "vmx_address" and args.vmx_high_memory)
+@@ -461,7 +464,7 @@
+         m5.checkpoint(str(Path(m5.options.outdir) / "checkpoint"))
+     if args.switch_to and args.guest == "vmx_transition":
+         m5.switchCpus(system, [(system.cpu, system.switch_cpu)])
+-    event = m5.simulate(10_000_000_000)
++    event = m5.simulate(120_000_000_000)
+ if (
+     args.guest == "pae"
+     and event.getCause() == "m5_exit instruction encountered"
+@@ -470,7 +473,7 @@
+         m5.checkpoint(str(Path(m5.options.outdir) / "checkpoint"))
+     if args.switch_to:
+         m5.switchCpus(system, [(system.cpu, system.switch_cpu)])
+-    event = m5.simulate(10_000_000_000)
++    event = m5.simulate(120_000_000_000)
+ print(f"PAGING RESULT: {event.getCause()} code={event.getCode()}")
+ if args.fixture:
+     raise SystemExit(0 if event.getCause() == "paging fixture passed" else 1)
+--- a/hierarchy_tests.py
++++ b/hierarchy_tests.py
+@@ -51,7 +51,7 @@
+     # ITLB. The disassembly check below establishes that one code page fits.
+     access(shared, code_page, 12)
+     l1 = lower = walks = 0
+-    for i in range(4096):
++    for i in range(8192):
+         page = order[i % pages]
+         vpn = base // 4096 + page
+         if access(data, vpn, 4):
+@@ -63,7 +63,7 @@
+         nxt = order[(i + 1) % pages]
+         address = base + 4096 * nxt + 64 * ((nxt // 2) % 64)
+         checksum = (((checksum << 7) | (checksum >> 57)) + address) & MASK
+-    return (pages, 4096, fingerprint, checksum), (l1, lower, walks)
++    return (pages, 8192, fingerprint, checksum), (l1, lower, walks)
+ 
+ 
+ def stats(out):
+--- a/translation_study.c
++++ b/translation_study.c
+@@ -6,7 +6,7 @@
+ #include "vmresume.c"
+ 
+ #define PAGE 4096
+-#define MAX_PAGES 128
++#define MAX_PAGES 2048
+ #define ALIGNED __attribute__((aligned(PAGE)))
+ typedef uint64_t Table[512];
+ static Table guest_root ALIGNED, guest_pdpt ALIGNED, guest_pd ALIGNED;
+@@ -14,7 +14,9 @@
+ Table study_alias_pt ALIGNED;
+ static Table ept_root[2] ALIGNED, ept_pdpt[2] ALIGNED, ept_pd[2] ALIGNED;
+ static Table ept_low[2][2] ALIGNED, ept_data_pt[2] ALIGNED;
+-static uint8_t data[4][PAGE] ALIGNED, nodes[MAX_PAGES][PAGE] ALIGNED;
++static uint8_t data[4][PAGE] ALIGNED;
++static uint8_t nodes[MAX_PAGES][PAGE] __attribute__((section(".sweep_nodes"), aligned(PAGE)));
++static Table sweep_guest_pt[4] ALIGNED, sweep_ept_pt[4] ALIGNED;
+ uint8_t study_pressure[8][PAGE] ALIGNED;
+ uint64_t study_first;
+ volatile uint64_t study_value, study_before;
+@@ -43,6 +45,15 @@
+         guest_pd[j] = (uint64_t)guest_pt[j] | 0x27;
+         for (unsigned i = 0; i < 512; ++i) {
+             guest_pt[j][i] = (512ull * j + i) * PAGE | 0x67;
++        }
++    }
++    for (unsigned j = 0; j < 4; ++j) {
++        guest_pd[8 + j] = (options[0] & 256) ?
++            (((8ull + j) << 21) | 0xe7) : ((uint64_t)sweep_guest_pt[j] | 0x27);
++        for (unsigned i = 0; i < 512; ++i) {
++            uint64_t addr = ((8ull + j) * 512 + i) * PAGE;
++            sweep_guest_pt[j][i] = addr | 0x67;
++            sweep_ept_pt[j][i] = addr | 0x337;
+         }
+     }
+     guest_pd[4] = 0x8000e7; // One 2 MiB guest leaf.
+@@ -61,6 +72,8 @@
+                 ept_low[root][j][i] = (512ull * j + i) * PAGE | 0x337;
+             }
+         }
++        for (unsigned j = 0; j < 4; ++j)
++            ept_pd[root][8 + j] = (uint64_t)sweep_ept_pt[j] | 0x107;
+         // Both EPT roots have identical final data mappings.
+         ept_pd[root][4] = (uint64_t)ept_data_pt[0] | 0x107;
+         ept_pd[root][5] = (uint64_t)ept_data_pt[1] | 0x107;
+@@ -89,7 +102,7 @@
+ static void
+ build_cycle(unsigned pages)
+ {
+-    unsigned order[MAX_PAGES];
++    static unsigned order[MAX_PAGES];
+     uint32_t seed = 1;
+     for (unsigned i = 0; i < pages; ++i) {
+         order[i] = i;
+@@ -111,7 +124,7 @@
+     study_first = node(order[0]);
+     // Verify the actual links during the common warm-up, outside the ROI.
+     uint64_t current = study_first;
+-    for (unsigned i = 0; i < 4096; ++i) {
++    for (unsigned i = 0; i < 8192; ++i) {
+         current = *(volatile uint64_t *)current;
+         check(current == node(order[(i + 1) % pages]), 902);
+         checksum = ((checksum << 7) | (checksum >> 57)) + current;
+@@ -122,7 +135,7 @@
+ bench_result(void)
+ {
+     check(study_value == checksum, 903);
+-    uint64_t values[] = {options[1], 4096, fingerprint, study_value};
++    uint64_t values[] = {options[1], 8192, fingerprint, study_value};
+     write_results(values, 4);
+ }
+ 
+@@ -139,6 +152,7 @@
+     cr0 &= ~(3ull << 29);
+     __asm__ volatile("mov %0, %%cr0" ::"r"(cr0) : "memory");
+     build_tables();
++    options[0] &= ~256ull;
+     if (options[0]) {
+         check(options[1] >= 1 && options[1] <= MAX_PAGES, 905);
+         build_cycle(options[1]);
+--- a/translation_study.S
++++ b/translation_study.S
+@@ -47,7 +47,7 @@
+ study_loop:
+     mov study_first(%rip), %rdx
+     xor %r8d, %r8d
+-    mov $4096, %ecx
++    mov $8192, %ecx
+     xor %edi, %edi
+     .byte 0x0f, 0x04
+     .word 0x21
+--- a/link.ld
++++ b/link.ld
+@@ -5,5 +5,6 @@
+     .rodata : { *(.rodata*) }
+     .data : { *(.data*) }
+     .bss : { *(.bss*) *(COMMON) BYTE(0) }
++    .sweep_nodes 0x1000000 (NOLOAD) : { *(.sweep_nodes) }
+     /DISCARD/ : { *(.eh_frame*) *(.comment*) }
+ }

@@ -1,0 +1,6 @@
+dir /dev 755 0 0
+nod /dev/console 600 0 0 c 5 1
+nod /dev/null 666 0 0 c 1 3
+nod /dev/kmsg 600 0 0 c 1 11
+file /init ${DEMO_BUILD}/init 755 0 0
+file /neil_vmx.ko ${DEMO_BUILD}/module/neil_vmx.ko 644 0 0
