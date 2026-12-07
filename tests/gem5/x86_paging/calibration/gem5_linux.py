@@ -15,6 +15,7 @@ from monitor.configuration import (
 )
 
 import m5
+from m5.objects import NULL
 
 from gem5.components.boards.x86_board import X86Board
 from gem5.components.cachehierarchies.classic.private_l1_private_l2_cache_hierarchy import (
@@ -24,6 +25,28 @@ from gem5.components.memory import SingleChannelDDR3_1600
 from gem5.components.processors.cpu_types import CPUTypes
 from gem5.components.processors.simple_processor import SimpleProcessor
 from gem5.isas import ISA
+
+
+class AlderLakeCalibrationCaches(PrivateL1PrivateL2CacheHierarchy):
+    """Single-core geometry; timing is a model starting point, not fitted."""
+
+    def __init__(self):
+        super().__init__(l1i_size="32KiB", l1d_size="48KiB", l2_size="1280KiB")
+
+    def incorporate_cache(self, board):
+        super().incorporate_cache(board)
+
+        def set_ways(node, level):
+            if node.name.startswith("l1d-cache-"):
+                node.cache.assoc = 12
+            elif node.name.startswith("l2-cache-"):
+                node.cache.assoc = 10
+            if node.cache is not None:
+                # Shuffle-first dependent loads should not train a stride
+                # prefetcher. Model prefetching separately.
+                node.cache.prefetcher = NULL
+
+        self.traverse(self._root, set_ways)
 
 
 def digest(path):
@@ -55,7 +78,53 @@ parser.add_argument(
     default=3_000_000_000_000,
     help="Maximum ticks to reach each guest marker",
 )
+parser.add_argument(
+    "--tlb-profile", choices=["legacy", "alder-lake-p"], default="legacy"
+)
+parser.add_argument(
+    "--lookup-cycles",
+    nargs=3,
+    type=int,
+    metavar=("ITLB", "DTLB", "STLB"),
+    help="Explicit illustrative or fitted per-probe lookup cycles",
+)
+parser.add_argument("--i9-reference", type=Path)
+parser.add_argument(
+    "--seed-stlb-from-reference",
+    action="store_true",
+    help="Opt in to the native differential starting point, not a fitted model",
+)
+parser.add_argument(
+    "--nested-mode",
+    choices=["uncached", "stage1", "combined", "hybrid"],
+    default="combined",
+)
 args = parser.parse_args()
+alder = args.tlb_profile == "alder-lake-p"
+lookup_cycles = args.lookup_cycles
+reference = (
+    json.loads(args.i9_reference.read_text()) if args.i9_reference else None
+)
+if not alder and (
+    lookup_cycles is not None
+    or reference is not None
+    or args.seed_stlb_from_reference
+    or args.nested_mode != "combined"
+):
+    parser.error("i9 options require --tlb-profile alder-lake-p")
+if args.seed_stlb_from_reference:
+    if reference is None or reference.get("schema") != 1 or lookup_cycles:
+        parser.error(
+            "the STLB seed needs a verified reference and no override"
+        )
+    seed_cycles = reference.get("stlb_seed_cycles")
+    if type(seed_cycles) is not int or not 0 < seed_cycles <= 30:
+        parser.error("invalid i9 STLB seed")
+    lookup_cycles = [0, 0, seed_cycles]
+if lookup_cycles is not None and any(v < 0 for v in lookup_cycles):
+    parser.error("lookup cycles must be nonnegative")
+if args.cpu == "atomic" and lookup_cycles and any(lookup_cycles):
+    parser.error("TLB lookup timing needs a timing or O3 CPU")
 pages = args.pages or [32]
 layouts = [args.layout]
 seeds = [args.seed]
@@ -83,6 +152,12 @@ kernel = args.kernel.resolve(strict=True)
 manifest = json.loads((kernel.parent / "manifest.json").read_text())["sha256"]
 if digest(kernel) != manifest["vmlinux"]:
     parser.error("Kernel differs from the image manifest")
+if reference is not None and (
+    reference.get("kernel_sha256") != manifest["vmlinux"]
+    or reference.get("binary_sha256") != manifest["page-chase"]
+    or reference.get("loads") != args.loads
+):
+    parser.error("hardware reference workload or kernel does not match")
 processor = SimpleProcessor(
     cpu_type=CPUTypes[args.cpu.upper()],
     isa=ISA.X86,
@@ -90,14 +165,26 @@ processor = SimpleProcessor(
     clk_freq=args.frequency,
 )
 cpu = processor.get_cores()[0].get_simobject()
-for tlb in (cpu.mmu.itb, cpu.mmu.dtb):
-    tlb.combined_entries = args.combined_entries if args.monitor else 0
+if alder:
+    cpu.mmu.configureHierarchy(
+        profile="alder-lake-p",
+        threads=1,
+        cycles=lookup_cycles,
+        nested=args.nested_mode,
+    )
+else:
+    for tlb in (cpu.mmu.itb, cpu.mmu.dtb):
+        tlb.combined_entries = args.combined_entries if args.monitor else 0
 board = X86Board(
     clk_freq=args.frequency,
     processor=processor,
     memory=SingleChannelDDR3_1600(size="256MiB"),
-    cache_hierarchy=PrivateL1PrivateL2CacheHierarchy(
-        l1i_size="32KiB", l1d_size="32KiB", l2_size="256KiB"
+    cache_hierarchy=(
+        AlderLakeCalibrationCaches()
+        if alder
+        else PrivateL1PrivateL2CacheHierarchy(
+            l1i_size="32KiB", l1d_size="32KiB", l2_size="256KiB"
+        )
     ),
 )
 board._set_fullsystem(True)
@@ -180,6 +267,13 @@ for case, ticks, stats, row in zip(cases, intervals, windows, payloads):
         cpu=args.cpu,
         frequency=args.frequency,
         sim_ticks=ticks,
+        sim_ns_per_load=ticks * 1e9 / m5.ticks.fromSeconds(1) / args.loads,
+        tlb_profile=args.tlb_profile,
+        lookup_cycles=lookup_cycles or [0, 0, 0],
+        nested_tlb=args.nested_mode if alder else "legacy",
+        i9_reference_sha256=(
+            digest(args.i9_reference) if args.i9_reference else None
+        ),
         binary_sha256=manifest["page-chase"],
         kernel_sha256=manifest["vmlinux"],
         user_ept_reads=probes,
@@ -187,8 +281,26 @@ for case, ticks, stats, row in zip(cases, intervals, windows, payloads):
         monitor_sha256=monitor_hash,
         guest_entries=int(cpu.mmu.dtb.size),
         combined_entries=int(cpu.mmu.dtb.combined_entries),
-        data_combined_read_hits=int(values[dtb + ".combined.readHits"]),
+        data_combined_read_hits=(
+            int(values.get(dtb + ".hierarchy.hits::combinedRead", 0))
+            + int(
+                values.get(
+                    cpu.mmu.stlb.path() + ".hierarchy.hits::combinedRead", 0
+                )
+            )
+            if alder
+            else int(values[dtb + ".combined.readHits"])
+        ),
     )
+    if alder:
+        stlb = cpu.mmu.stlb.path()
+        row["stlb_final_read_hits"] = int(
+            values.get(stlb + ".hierarchy.hits::combinedRead", 0)
+        )
+        row["stlb_stage_read_hits"] = sum(
+            int(values.get(stlb + f".hierarchy.hits::{kind}Read", 0))
+            for kind in ("native", "guest")
+        )
     for side, name in (("data", dtb), ("inst", itb)):
         for stage in ("guest", "ept"):
             key = name + ".walker.traffic." + stage + "Reads"

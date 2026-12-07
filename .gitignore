@@ -41,3 +41,6 @@ typings
 .DS_Store
 
 resources/
+
+# Local immutable calibration inputs and raw measurements.
+.calibration-inputs/
