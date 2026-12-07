@@ -267,7 +267,7 @@ for case, ticks, stats, row in zip(cases, intervals, windows, payloads):
         cpu=args.cpu,
         frequency=args.frequency,
         sim_ticks=ticks,
-        sim_ns_per_load=ticks * 1e9 / m5.ticks.fromSeconds(1) / args.loads,
+        sim_ns_per_load=ticks * 1e9 / m5.ticks.fromSeconds(1.0) / args.loads,
         tlb_profile=args.tlb_profile,
         lookup_cycles=lookup_cycles or [0, 0, 0],
         nested_tlb=args.nested_mode if alder else "legacy",
