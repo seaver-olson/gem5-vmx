@@ -445,6 +445,12 @@ validGuestSegment(int index, uint16_t selector, uint64_t base,
             (base32 && bits(base, 63, 32) != 0)) {
         return false;
     }
+    // Unrestricted guest is not exposed, so SS.RPL must match CS.RPL
+    // even when the guest marks SS unusable.
+    const uint8_t rpl = bits(selector, 1, 0);
+    if (index == segment_idx::Ss && rpl != cpl) {
+        return false;
+    }
     if (attr.unusable) {
         return true;
     }
@@ -460,7 +466,6 @@ validGuestSegment(int index, uint16_t selector, uint64_t base,
     }
 
     const uint8_t type = attr.type;
-    const uint8_t rpl = bits(selector, 1, 0);
     switch (index) {
       case segment_idx::Cs:
         if (!attr.system || !(type & 0x8) || !(type & 0x1) ||
@@ -474,8 +479,8 @@ validGuestSegment(int index, uint16_t selector, uint64_t base,
         return (type & 0x4) ? attr.dpl <= ssDpl : attr.dpl == ssDpl;
 
       case segment_idx::Ss:
-        return attr.system && !(type & 0x8) && (type & 0x3) == 0x3 &&
-            attr.dpl == cpl && rpl == cpl;
+          return attr.system && !(type & 0x8) && (type & 0x3) == 0x3 &&
+                 attr.dpl == cpl;
 
       case segment_idx::Es:
       case segment_idx::Ds:
@@ -1111,9 +1116,8 @@ VmxState::loadGuestState(ThreadContext *tc, Vmcs &vmcs, Addr &guestRip) const
     tc->setMiscReg(misc_reg::Cr0, vmx::mergeLoadedCr0(
                 tc->readMiscRegNoEffect(misc_reg::Cr0), guestCr0));
     tc->setMiscReg(misc_reg::Cr3, guestCr3);
-    // Load-debug-controls is not advertised. Intel specifies the reset DR7
-    // value when that entry control is clear.
-    tc->setMiscReg(misc_reg::Dr7, 0x400);
+    // Load-debug-controls is not advertised. With that control clear,
+    // preserve live DR7 on entry; the separate VM-exit path resets it.
 
     for (const auto &segment : GuestSegments) {
         tc->setMiscReg(misc_reg::segSel(segment.index),
@@ -1250,6 +1254,7 @@ VmxState::loadHostState(ThreadContext *tc, Vmcs &vmcs, Addr &hostRip) const
                 tc->readMiscRegNoEffect(misc_reg::Cr0), hostCr0));
     tc->setMiscReg(misc_reg::Cr3, hostCr3);
     tc->setMiscReg(misc_reg::Dr7, 0x400);
+    tc->setMiscReg(misc_reg::DebugCtlMsr, 0);
 
     for (const auto &hostSelector : HostSelectors) {
         const uint64_t selector = readOrZero(vmcs, hostSelector.selector);

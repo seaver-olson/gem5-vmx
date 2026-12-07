@@ -745,6 +745,34 @@ transition_exit(unsigned resume, void (*rip)(void), uint64_t reason,
     check(*(volatile uint64_t *)0x400000 == 0x484f5354, 223);
 }
 
+static volatile uint64_t guest_debug_dr7;
+
+static void
+transition_debug_guest(void)
+{
+    uint64_t dr7;
+    __asm__ volatile("mov %%dr7, %0" : "=r"(dr7));
+    guest_debug_dr7 = dr7;
+    __asm__ volatile("vmcall" ::: "memory");
+    __builtin_unreachable();
+}
+
+static void
+test_transition_debug(uint64_t cr0, uint64_t cr3, uint64_t cr4)
+{
+    // With debug loading disabled, no breakpoint is enabled by this value.
+    const uint64_t dr7 = 0x600;
+    __asm__ volatile("mov %0, %%dr7" ::"r"(dr7));
+    fault_vector = 0;
+    probe_wrmsr(0x1d9, 1);
+    check(!fault_vector && msr(0x1d9) == 1, 800);
+    transition_exit(1, transition_debug_guest, 18, cr0, cr3, cr4);
+    check(guest_debug_dr7 == dr7, 801);
+    uint64_t host_dr7;
+    __asm__ volatile("mov %%dr7, %0" : "=r"(host_dr7));
+    check(host_dr7 == 0x400 && msr(0x1d9) == 0, 802);
+}
+
 static void
 test_transition_segments(uint64_t cr0, uint64_t cr3, uint64_t cr4)
 {
@@ -838,6 +866,13 @@ test_vmx_transition(uint64_t cr0, uint64_t cr3, uint64_t cr4, uint64_t pointer)
           236);
 
     test_transition_segments(cr0, cr3, cr4);
+    test_transition_debug(cr0, cr3, cr4);
+
+    // An unusable SS with the matching selector is still a legal guest.
+    uint64_t ss_rights = read_field(0x4818);
+    field(0x4818, 1u << 16);
+    transition_exit(1, transition_debug_guest, 18, cr0, cr3, cr4);
+    field(0x4818, ss_rights);
 
     // Masked TS with shadow zero: CLTS must not clear the real guest TS.
     field(0x6802, (uint64_t)roots[0]);
@@ -892,7 +927,11 @@ test_vmx_transition(uint64_t cr0, uint64_t cr3, uint64_t cr4, uint64_t pointer)
     check((op_vmresume(0, 0, 0) & 0x8d5) == 1, 249);
     check(!(op_vmptrld((uint64_t)&pointer, 0, 0) & 0x41), 250);
     field(0x6826, 1ull << 48); // Noncanonical guest SYSENTER_EIP.
+    fault_vector = 0;
+    probe_wrmsr(0x1d9, 1);
+    check(!fault_vector && msr(0x1d9) == 1, 803);
     transition_exit(0, guest_entry, (1ull << 31) | 33, cr0, cr3, cr4);
+    check(msr(0x1d9) == 0, 804);
     check(read_field(0x6400) == 0 && read_field(0x4404) == info &&
               read_field(0x4406) == error && guest_runs == 0,
           251);

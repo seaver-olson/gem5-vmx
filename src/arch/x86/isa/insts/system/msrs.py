@@ -39,7 +39,9 @@
 microcode = """
 def macroop RDMSR
 {
-    ld t2, intseg, [8, rcx, t0], "IntAddrPrefixMSR << 3", \
+    # MSR indices are 32-bit ECX operands.
+    mov t4, t4, rcx, dataSize=4
+    ld t2, intseg, [8, t4, t0], "IntAddrPrefixMSR << 3", \
         dataSize=8, addressSize=8
     mov rax, rax, t2, dataSize=4
     srli t2, t2, 32, dataSize=8
@@ -52,8 +54,9 @@ def macroop WRMSR
     mov t2, t2, rax, dataSize=4
     slli t3, rdx, 32, dataSize=8
     or t2, t2, t3, dataSize=8
-    chkwrmsr rcx, t2, dataSize=8
-    st t2, intseg, [8, rcx, t0], "IntAddrPrefixMSR << 3", \
+    mov t4, t4, rcx, dataSize=4
+    chkwrmsr t4, t2, dataSize=8
+    st t2, intseg, [8, t4, t0], "IntAddrPrefixMSR << 3", \
         dataSize=8, addressSize=8
 };
 
