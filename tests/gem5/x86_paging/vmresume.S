@@ -178,6 +178,45 @@ transition_exit2:
     vmcall
     ud2
 
+// LTR must set busy in the cached TR and in memory. Inspect descriptor-
+// table limits through VMREAD, which exposes stale register high bits.
+.global transition_load_tables
+transition_load_tables:
+    lgdt transition_gdtr(%rip)
+    lidt transition_idtr(%rip)
+    mov $32, %eax
+    ltr %ax
+    vmcall
+    ud2
+
+.data
+.balign 8
+transition_gdt:
+    .quad 0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0
+.global transition_tss_descriptor
+transition_tss_descriptor:
+    .quad 0x0000890000000067, 0
+transition_gdtr:
+    .word 47
+    .quad transition_gdt
+transition_idtr:
+    .word 0xfff
+    .quad 0
+.text
+
+.global transition_sysret, transition_syscall, transition_syscall_handler
+transition_sysret:
+    lea 1f(%rip), %rcx
+    mov $2, %r11d
+    sysretq
+1:  cpuid
+transition_syscall:
+    syscall
+    ud2
+transition_syscall_handler:
+    vmcall
+    ud2
+
 .global transition_clts, transition_clts_exit
 transition_clts:
     clts

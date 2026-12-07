@@ -400,6 +400,8 @@ ISA::setMiscRegNoEffect(RegIndex idx, RegVal val)
       case misc_reg::X87Top:
         reg_width = 3;
         break;
+      case misc_reg::TsgLimit:
+      case misc_reg::IdtrLimit:
       case misc_reg::Ftw:
         reg_width = 16;
         break;

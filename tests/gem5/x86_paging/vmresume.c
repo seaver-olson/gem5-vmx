@@ -668,6 +668,9 @@ static volatile uint64_t data[2][512] __attribute__((aligned(4096)));
 volatile uint64_t transition_seen[6], transition_root_b;
 extern void transition_guest(void), transition_exit1(void);
 extern void transition_exit2(void), transition_clts(void);
+extern void transition_load_tables(void), transition_sysret(void);
+extern void transition_syscall(void), transition_syscall_handler(void);
+extern volatile uint64_t transition_tss_descriptor;
 extern void transition_clts_exit(void), transition_cr3(void);
 extern void transition_cr3_instruction(void), transition_pf(void);
 extern void transition_getsec(void), transition_xsetbv(void);
@@ -743,6 +746,46 @@ transition_exit(unsigned resume, void (*rip)(void), uint64_t reason,
 }
 
 static void
+test_transition_segments(uint64_t cr0, uint64_t cr3, uint64_t cr4)
+{
+    const unsigned table_fields[] = {0x6816, 0x4810, 0x6818, 0x4812};
+    uint64_t saved_tables[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        saved_tables[i] = read_field(table_fields[i]);
+    }
+    transition_exit(1, transition_load_tables, 18, cr0, cr3, cr4);
+    check(read_field(0x4810) == 47 && read_field(0x4812) == 0xfff, 780);
+    check(read_field(0x80e) == 32 && read_field(0x4822) == 0x8b, 781);
+    check(transition_tss_descriptor == 0x00008b0000000067ull, 782);
+    for (unsigned i = 0; i < 4; ++i) {
+        field(table_fields[i], saved_tables[i]);
+    }
+
+    // A Linux system call can exit to the monitor at either privilege
+    // level. VMRESUME must accept the segment caches in both directions.
+    const uint64_t star = msr(0xc0000081), lstar = msr(0xc0000082);
+    const uint64_t efer = msr(0xc0000080);
+    probe_wrmsr(0xc0000080, efer | 1);
+    probe_wrmsr(0xc0000081, (16ull << 48) | (8ull << 32));
+    probe_wrmsr(0xc0000082, (uint64_t)transition_syscall_handler);
+    for (unsigned i = 0; i < 3; ++i) {
+        roots[1][i][0] |= 4; // User-mode text for the SYSRET target.
+    }
+    transition_exit(1, transition_sysret, 10, cr0, cr3, cr4);
+    check(read_field(0x802) == 35 && read_field(0x4816) == 0xa0fb, 783);
+    check(read_field(0x804) == 27 && read_field(0x4818) == 0xc0f3, 784);
+    transition_exit(1, transition_syscall, 18, cr0, cr3, cr4);
+    check(read_field(0x802) == 8 && read_field(0x4816) == 0xa09b, 785);
+    check(read_field(0x804) == 16 && read_field(0x4818) == 0xc093, 786);
+    for (unsigned i = 0; i < 3; ++i) {
+        roots[1][i][0] &= ~4ull;
+    }
+    probe_wrmsr(0xc0000082, lstar);
+    probe_wrmsr(0xc0000081, star);
+    probe_wrmsr(0xc0000080, efer);
+}
+
+static void
 test_vmx_transition(uint64_t cr0, uint64_t cr3, uint64_t cr4, uint64_t pointer)
 {
     test_vmx_capabilities();
@@ -793,6 +836,8 @@ test_vmx_transition(uint64_t cr0, uint64_t cr3, uint64_t cr4, uint64_t pointer)
     check(transition_seen[4] == 1 &&
               read_field(0x681e) == (uint64_t)transition_exit2,
           236);
+
+    test_transition_segments(cr0, cr3, cr4);
 
     // Masked TS with shadow zero: CLTS must not clear the real guest TS.
     field(0x6802, (uint64_t)roots[0]);

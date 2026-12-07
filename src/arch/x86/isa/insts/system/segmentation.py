@@ -258,11 +258,12 @@ def macroop LTR_64_R
     ld t2, tsg, [8, t4, t0], 8, dataSize=8
     chks reg, t1, TSSCheck
     wrdh t3, t1, t2
+    limm t6, (1 << 41), dataSize=8
+    or t1, t1, t6, dataSize=8
+    st t1, tsg, [8, t4, t0], dataSize=8
+    wrsel tr, reg, dataSize=2
     wrdl tr, t1, reg
     wrbase tr, t3, dataSize=8
-    limm t5, (1 << 9)
-    or t1, t1, t5
-    st t1, tsg, [8, t4, t0], dataSize=8
 };
 
 def macroop LTR_64_M
@@ -276,11 +277,12 @@ def macroop LTR_64_M
     ld t2, tsg, [8, t4, t0], 8, dataSize=8
     chks t5, t1, TSSCheck
     wrdh t3, t1, t2
+    limm t6, (1 << 41), dataSize=8
+    or t1, t1, t6, dataSize=8
+    st t1, tsg, [8, t4, t0], dataSize=8
+    wrsel tr, t5, dataSize=2
     wrdl tr, t1, t5
     wrbase tr, t3, dataSize=8
-    limm t5, (1 << 9)
-    or t1, t1, t5
-    st t1, tsg, [8, t4, t0], dataSize=8
 };
 
 def macroop LTR_64_P
@@ -295,11 +297,12 @@ def macroop LTR_64_P
     ld t2, tsg, [8, t4, t0], 8, dataSize=8
     chks t5, t1, TSSCheck
     wrdh t3, t1, t2
+    limm t6, (1 << 41), dataSize=8
+    or t1, t1, t6, dataSize=8
+    st t1, tsg, [8, t4, t0], dataSize=8
+    wrsel tr, t5, dataSize=2
     wrdl tr, t1, t5
     wrbase tr, t3, dataSize=8
-    limm t5, (1 << 9)
-    or t1, t1, t5
-    st t1, tsg, [8, t4, t0], dataSize=8
 };
 
 def macroop LTR_R
@@ -310,10 +313,11 @@ def macroop LTR_R
     srli t4, reg, 3, dataSize=2
     ldst t1, tsg, [8, t4, t0], dataSize=8
     chks reg, t1, TSSCheck
-    wrdl tr, t1, reg
-    limm t5, (1 << 9)
-    or t1, t1, t5
+    limm t6, (1 << 41), dataSize=8
+    or t1, t1, t6, dataSize=8
     st t1, tsg, [8, t4, t0], dataSize=8
+    wrsel tr, reg, dataSize=2
+    wrdl tr, t1, reg
 };
 
 def macroop LTR_M
@@ -325,10 +329,11 @@ def macroop LTR_M
     srli t4, t5, 3, dataSize=2
     ldst t1, tsg, [8, t4, t0], dataSize=8
     chks t5, t1, TSSCheck
-    wrdl tr, t1, t5
-    limm t5, (1 << 9)
-    or t1, t1, t5
+    limm t6, (1 << 41), dataSize=8
+    or t1, t1, t6, dataSize=8
     st t1, tsg, [8, t4, t0], dataSize=8
+    wrsel tr, t5, dataSize=2
+    wrdl tr, t1, t5
 };
 
 def macroop LTR_P
