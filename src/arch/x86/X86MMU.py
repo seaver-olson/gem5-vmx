@@ -73,8 +73,14 @@ class X86MMU(BaseMMU):
         fill="eager",
         inclusion="independent",
         nested="combined",
+        profile="skylake-client",
     ):
-        """Install the split L1 and shared Skylake-client STLB on one MMU."""
+        """Install split L1 TLBs and a core-shared STLB."""
+        if profile not in {"skylake-client", "alder-lake-p"}:
+            raise ValueError(f"unknown x86 TLB profile: {profile}")
+        alder = profile == "alder-lake-p"
+        if alder and threads != 1:
+            raise ValueError("alder-lake-p models one active P-core thread")
         delays = {"geometry": (0, 0, 0), "illustrative": (1, 1, 8)}[timing]
         if cycles is not None:
             if len(cycles) != 3 or any(x < 0 for x in cycles):
@@ -99,7 +105,12 @@ class X86MMU(BaseMMU):
         self.stlb = X86TLB(
             size=0,
             entry_type="unified",
-            banks=[bank(128, 12, [12, 21, 22]), bank(4, 4, [30])],
+            banks=(
+                [bank(128, 8, [12, 21, 22]), bank(128, 8, [12, 30])]
+                if alder
+                else [bank(128, 12, [12, 21, 22]), bank(4, 4, [30])]
+            ),
+            overlap_bank_vpn_bit=7 if alder else -1,
             walker=NULL,
             lookup_cycles=delays[2],
         )
@@ -107,8 +118,8 @@ class X86MMU(BaseMMU):
             size=0,
             entry_type="instruction",
             banks=[
-                bank(16, 8, [12], "dynamic"),
-                bank(1, 8, [21, 22], "private"),
+                bank(32 if alder else 16, 8, [12], "dynamic"),
+                bank(4 if alder else 1, 8, [21, 22], "private"),
             ],
             next_level=self.stlb,
             lookup_cycles=delays[0],
@@ -116,7 +127,11 @@ class X86MMU(BaseMMU):
         self.dtb = X86TLB(
             size=0,
             entry_type="data",
-            banks=[bank(16, 4, [12]), bank(8, 4, [21, 22]), bank(1, 4, [30])],
+            banks=[
+                bank(16, 4, [12]),
+                bank(8, 4, [21, 22]),
+                bank(1, 8 if alder else 4, [30]),
+            ],
             next_level=self.stlb,
             lookup_cycles=delays[1],
         )

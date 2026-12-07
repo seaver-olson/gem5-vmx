@@ -59,6 +59,7 @@ TLB::TLB(const Params &p)
       combinedHitLatency(p.combined_hit_latency),
       lookupCycles(p.lookup_cycles),
       banks(p.banks),
+      overlapBankVpnBit(p.overlap_bank_vpn_bit),
       size(banks.empty() ? p.size : 0),
       tlb(size),
       lruSeq(0),
@@ -73,11 +74,13 @@ TLB::TLB(const Params &p)
     fatal_if(!banked() && nextLevel(), "Unbanked x86 TLB has a next level");
     fatal_if(banked() && (p.combined_entries || p.combined_hit_latency),
              "Legacy combined capacity/latency cannot augment a banked TLB");
+    fatal_if(overlapBankVpnBit < -1 || overlapBankVpnBit >= 64,
+             "Invalid overlap bank VPN bit in %s", name());
     std::set<unsigned> shifts;
     for (auto *bank : banks) {
         bank->attach(this);
         for (unsigned shift : bank->store.shifts) {
-            fatal_if(!shifts.insert(shift).second,
+            fatal_if(!shifts.insert(shift).second && overlapBankVpnBit < 0,
                      "Overlapping page-size banks in %s", name());
         }
     }
@@ -190,12 +193,41 @@ void
 TLB::selected(const BankEntry &entry, unsigned thread, BaseMMU::Mode mode)
 {
     ++levelStats.hits[LevelStats::index(entry.kind, mode)];
+    if (auto *bank = bankFor(entry.linearBase, entry.shift)) {
+        bank->store.touch(entry, thread);
+    }
+}
+
+// This is an explicit modeling policy, not a claim about Intel's bank select.
+// Compute from the mapping's VPN so refresh and LRU touch select the same
+// bank.
+TlbBank *
+TLB::bankFor(Addr address, unsigned shift) const
+{
+    unsigned eligible = 0;
+    TlbBank *first = nullptr;
     for (auto *bank : banks) {
-        if (bank->store.supports(entry.shift)) {
-            bank->store.touch(entry, thread);
-            return;
+        if (!bank->store.supports(shift)) {
+            continue;
+        }
+        if (!first) {
+            first = bank;
+        }
+        if (overlapBankVpnBit < 0) {
+            return first;
+        }
+        ++eligible;
+    }
+    if (eligible < 2) {
+        return first;
+    }
+    unsigned index = ((address >> shift) >> overlapBankVpnBit) % eligible;
+    for (auto *bank : banks) {
+        if (bank->store.supports(shift) && index-- == 0) {
+            return bank;
         }
     }
+    return nullptr;
 }
 
 bool
@@ -209,16 +241,14 @@ TLB::supports(unsigned shift) const
 std::optional<BankEntry>
 TLB::fill(const BankEntry &entry, unsigned thread)
 {
-    for (auto *bank : banks) {
-        if (bank->store.supports(entry.shift)) {
-            ++levelStats.fills;
-            bool refresh = false;
-            auto victim = bank->store.insert(entry, thread, &refresh);
-            if (victim && !refresh) {
-                ++levelStats.evictions;
-            }
-            return victim;
+    if (auto *bank = bankFor(entry.linearBase, entry.shift)) {
+        ++levelStats.fills;
+        bool refresh = false;
+        auto victim = bank->store.insert(entry, thread, &refresh);
+        if (victim && !refresh) {
+            ++levelStats.evictions;
         }
+        return victim;
     }
     return {};
 }

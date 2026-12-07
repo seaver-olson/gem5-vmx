@@ -31,7 +31,9 @@ parser.add_argument("--combined-entries", type=int, default=0)
 parser.add_argument("--combined-hit-cycles", type=int, default=0)
 parser.add_argument("--guest-entries", type=int, default=64)
 parser.add_argument(
-    "--tlb-profile", choices=["legacy", "skylake-client"], default="legacy"
+    "--tlb-profile",
+    choices=["legacy", "skylake-client", "alder-lake-p"],
+    default="legacy",
 )
 parser.add_argument(
     "--tlb-timing", choices=["geometry", "illustrative"], default="geometry"
@@ -214,6 +216,8 @@ for instruction in ("vmresume", "vmlaunch"):
             "and >= 1 cycle"
         )
 args.fixture |= args.transport or args.ept_only or args.combined_fixture
+alder = args.tlb_profile == "alder-lake-p"
+banked = args.tlb_profile != "legacy"
 root = Root(full_system=True)
 root.system = system = System()
 system.clk_domain = SrcClockDomain(
@@ -251,10 +255,28 @@ if args.cpu == "o3":
             if latency is not None:
                 op.opLat = latency
 if args.caches:
-    for name in ("icache", "dcache"):
+    data_bus = system.membus
+    if alder:
+        system.l2bus = L2XBar()
+        system.l2cache = Cache(
+            size="1280KiB",
+            assoc=10,
+            tag_latency=8,
+            data_latency=8,
+            response_latency=2,
+            mshrs=16,
+            tgts_per_mshr=8,
+        )
+        system.l2bus.mem_side_ports = system.l2cache.cpu_side
+        system.l2cache.mem_side = system.membus.cpu_side_ports
+        data_bus = system.l2bus
+    for name, alder_size, alder_ways in (
+        ("icache", "32KiB", 8),
+        ("dcache", "48KiB", 12),
+    ):
         cache = Cache(
-            size="16KiB",
-            assoc=2,
+            size=alder_size if alder else "16KiB",
+            assoc=alder_ways if alder else 2,
             tag_latency=2,
             data_latency=2,
             response_latency=2,
@@ -262,7 +284,7 @@ if args.caches:
             tgts_per_mshr=8,
         )
         setattr(system, name, cache)
-        cache.mem_side = system.membus.cpu_side_ports
+        cache.mem_side = data_bus.cpu_side_ports
         setattr(system.cpu, name + "_port", cache.cpu_side)
 else:
     system.cpu.icache_port = system.membus.cpu_side_ports
@@ -270,7 +292,7 @@ else:
 
 
 def configure_tlb(cpu):
-    if args.tlb_profile == "skylake-client":
+    if banked:
         if (
             args.combined_entries
             or args.combined_hit_cycles
@@ -289,6 +311,7 @@ def configure_tlb(cpu):
             fill=args.tlb_fill,
             inclusion=args.tlb_inclusion,
             nested=args.nested_tlb,
+            profile=args.tlb_profile,
         )
         banks = dict(
             zip(
@@ -321,9 +344,7 @@ def configure_tlb(cpu):
             or args.tlb_inclusion != "independent"
             or args.nested_tlb != "combined"
         ):
-            parser.error(
-                "hierarchy parameters require --tlb-profile skylake-client"
-            )
+            parser.error("hierarchy parameters require a banked --tlb-profile")
         # The original fixture deliberately checks a shared I/D TLB.
         cpu.mmu.dtb.size = args.guest_entries
         cpu.mmu.dtb.combined_entries = args.combined_entries
@@ -332,7 +353,9 @@ def configure_tlb(cpu):
 
 
 configure_tlb(system.cpu)
-if args.caches and not args.direct_walker:
+if alder and args.caches and not args.direct_walker:
+    walker_port = system.l2bus.cpu_side_ports
+elif args.caches and not args.direct_walker:
     system.walkcache = Cache(
         size="8KiB",
         assoc=4,
@@ -343,7 +366,7 @@ if args.caches and not args.direct_walker:
         tgts_per_mshr=8,
     )
     system.walkcache.mem_side = system.membus.cpu_side_ports
-    if args.tlb_profile == "skylake-client":
+    if banked:
         system.walkbus = L2XBar(
             width=64,
             frontend_latency=0,
@@ -358,7 +381,7 @@ if args.caches and not args.direct_walker:
 else:
     walker_port = system.membus.cpu_side_ports
 system.cpu.mmu.dtb.walker.port = walker_port
-if args.tlb_profile == "skylake-client":
+if banked:
     system.cpu.mmu.itb.walker.port = walker_port
 system.cpu.createInterruptController()
 system.cpu.createThreads()

@@ -73,6 +73,10 @@ class X86TLB(BaseTLB):
     cxx_header = "arch/x86/tlb.hh"
 
     banks = VectorParam.X86TLBBank([], "Page-size banks for this level")
+    overlap_bank_vpn_bit = Param.Int(
+        -1,
+        "Initial VPN bit for selecting among overlapping banks; -1 forbids overlap",
+    )
     lookup_cycles = Param.Cycles(0, "Per-probe timing-mode CPU cycles")
     size = Param.Unsigned(64, "Legacy single-level TLB entries")
     combined_entries = Param.Unsigned(0, "Final guest/EPT translations")

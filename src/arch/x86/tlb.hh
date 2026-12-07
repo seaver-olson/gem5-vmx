@@ -80,6 +80,8 @@ namespace X86ISA
         const Cycles lookupCycles;
         void attach(const BaseMMU *mmu);
         const std::vector<TlbBank *> banks;
+        const int overlapBankVpnBit;
+        TlbBank *bankFor(Addr address, unsigned shift) const;
 
         bool
         banked() const
