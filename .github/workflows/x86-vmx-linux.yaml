@@ -1,0 +1,46 @@
+---
+name: x86 Linux disk boot
+
+on:
+    pull_request:
+    workflow_dispatch:
+
+jobs:
+    linux:
+        name: Timing x86 Linux (native and VMX/EPT)
+        runs-on: ubuntu-24.04
+        container: ghcr.io/gem5/ubuntu-24.04_all-dependencies:latest
+        timeout-minutes: 360
+        steps:
+            - uses: actions/checkout@v7
+            - name: Build x86 gem5 and monitor
+              run: |
+                  scons -Q build/X86/gem5.opt -j "$(nproc)"
+                  make -C util/x86-vmx-monitor
+            - name: Run the two disk boot suites
+              working-directory: tests
+              run: |
+                  timeout --kill-after=1m 180m ./main.py run \
+                      gem5/x86_vmx_linux --isa=X86 --variant=opt \
+                      --length=long --skip-build -t 2
+            - name: Require execution and evidence from both boots
+              working-directory: tests
+              run: |
+                  python3 - <<'PY'
+                  import xml.etree.ElementTree as ET
+                  suites = ET.parse("testing-results/results.xml").findall("testsuite")
+                  expected = {"x86-linux-disk-" + mode + "-X86-x86_64-opt"
+                              for mode in ("native", "vmx")}
+                  assert {s.get("name") for s in suites} == expected
+                  for suite in suites:
+                      cases = suite.findall("testcase")
+                      name = suite.get("name")
+                      assert {name, name + "-CheckLinuxBoot"} <= {c.get("name") for c in cases}
+                      assert all(c.get("status") == "Passed" for c in cases)
+                  PY
+            - name: Preserve configs, traces, console, stats and test results
+              if: always()
+              uses: actions/upload-artifact@v7
+              with:
+                  name: x86-linux-boot-evidence
+                  path: tests/testing-results/
