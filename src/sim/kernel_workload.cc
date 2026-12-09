@@ -130,18 +130,23 @@ KernelWorkload::initState()
         DPRINTF(Loader, "Kernel loaded...\n");
     }
 
-    std::vector<Addr> extras_addrs = params().extras_addrs;
-    if (extras_addrs.empty())
-        extras_addrs.resize(params().extras.size(), MaxAddr);
-    for (int idx = 0; idx < extras.size(); idx++) {
-        const Addr load_addr = extras_addrs[idx];
-        auto image = extras[idx]->buildImage();
-        if (load_addr != MaxAddr)
-            image = image.offset(load_addr);
-        else
-            image = image.move(mapper);
-        image.write(phys_mem);
+    for (size_t i = 0; i < extras.size(); ++i) {
+        extraImage(i).write(phys_mem);
     }
+}
+
+loader::MemoryImage
+KernelWorkload::extraImage(size_t index) const
+{
+    auto extra = extras[index]->buildImage();
+    const auto &addrs = params().extras_addrs;
+    if (!addrs.empty() && addrs[index] != MaxAddr) {
+        extra.offset(addrs[index]);
+    } else {
+        extra.move(
+            [this](Addr a) { return (a & _loadAddrMask) + _loadAddrOffset; });
+    }
+    return extra;
 }
 
 void

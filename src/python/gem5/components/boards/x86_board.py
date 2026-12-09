@@ -86,6 +86,7 @@ class X86Board(AbstractSystemBoard, KernelDiskWorkload, SEBinaryWorkload):
         memory: AbstractMemorySystem,
         cache_hierarchy: AbstractCacheHierarchy,
     ) -> None:
+        self._bootloader = []
         super().__init__(
             clk_freq=clk_freq,
             processor=processor,
@@ -113,7 +114,9 @@ class X86Board(AbstractSystemBoard, KernelDiskWorkload, SEBinaryWorkload):
             self.pc.pci_host.internal_bus.forward_latency = 0
             self.pc.pci_host.internal_bus.response_latency = 0
 
-            self.workload = X86FsLinux()
+            self.workload = X86FsLinux(
+                bootloader=self._bootloader[0] if self._bootloader else ""
+            )
 
             # North Bridge
             self.iobus = IOXBar()

@@ -37,7 +37,11 @@
 
 #include "arch/x86/linux/fs_workload.hh"
 
+#include <algorithm>
+#include <memory>
+
 #include "arch/x86/regs/int.hh"
+#include "base/loader/elf_object.hh"
 #include "base/trace.hh"
 #include "cpu/pc_event.hh"
 #include "cpu/thread_context.hh"
@@ -174,7 +178,70 @@ FsLinux::initState()
      * Pass the location of the real mode data structure to the kernel
      * using register %esi. We'll use %rsi which should be equivalent.
      */
-    system->threads[0]->setReg(int_reg::Rsi, realModeData);
+    auto *tc = system->threads[0];
+    tc->setReg(int_reg::Rsi, realModeData);
+    if (!params().bootloader.empty()) {
+        loadBootloader(tc);
+    }
+}
+
+void
+FsLinux::loadBootloader(ThreadContext *tc)
+{
+    const auto &path = params().bootloader;
+    std::unique_ptr<loader::ObjectFile> obj(loader::createObjectFile(path));
+    fatal_if(!dynamic_cast<loader::ElfObject *>(obj.get()) ||
+                 obj->getArch() != loader::X86_64 || obj->getInterpreter(),
+             "Expected a statically linked x86-64 ELF bootloader: %s", path);
+
+    const auto boot = obj->buildImage();
+    const Addr entry = obj->entryPoint();
+    fatal_if(!boot.contains(entry),
+             "Bootloader entry %#x is outside its "
+             "physical load segments: %s",
+             entry, path);
+
+    const auto ram = system->getPhysMem().getConfAddrRanges();
+    AddrRangeList occupied;
+    auto record = [&occupied](const loader::MemoryImage &image) {
+        for (const auto &seg : image.segments()) {
+            if (seg.size) {
+                occupied.push_back(RangeSize(seg.base, seg.size));
+            }
+        }
+    };
+    record(image);
+    for (size_t i = 0; i < extras.size(); ++i) {
+        record(extraImage(i));
+    }
+
+    for (const auto &seg : boot.segments()) {
+        if (!seg.size) {
+            continue;
+        }
+        // The BSP maps the first 4 GiB. Its boot tables and firmware
+        // occupy low memory. The bootloader uses physical link addresses.
+        constexpr Addr limit = 1ULL << 32;
+        fatal_if(seg.base < 0x100000 || seg.base >= limit ||
+                     seg.size > limit - seg.base,
+                 "Bootloader segment outside x86 bootstrap RAM: %s", path);
+        const auto range = RangeSize(seg.base, seg.size);
+        fatal_if(std::none_of(
+                     ram.begin(), ram.end(),
+                     [&](const AddrRange &r) { return range.isSubset(r); }),
+                 "Bootloader segment %s outside physical RAM",
+                 range.to_string());
+        fatal_if(std::any_of(
+                     occupied.begin(), occupied.end(),
+                     [&](const AddrRange &r) { return range.intersects(r); }),
+                 "Bootloader segment %s overlaps a workload image",
+                 range.to_string());
+    }
+
+    fatal_if(!boot.write(system->physProxy), "Cannot load bootloader %s",
+             path);
+    tc->setReg(int_reg::Rdi, getEntry());
+    tc->pcState(entry);
 }
 
 } // namespace X86ISA

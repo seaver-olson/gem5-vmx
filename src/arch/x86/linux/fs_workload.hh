@@ -55,6 +55,8 @@ class FsLinux : public X86ISA::FsWorkload
     PCEvent *kernelOopsPcEvent = nullptr;
     void addExitOnKernelPanicEvent();
     void addExitOnKernelOopsEvent();
+    void loadBootloader(ThreadContext *tc);
+
   protected:
     E820Table *e820Table;
 

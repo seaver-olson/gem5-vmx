@@ -65,6 +65,7 @@ class KernelWorkload : public Workload
     Addr _start, _end;
 
     std::vector<loader::ObjectFile *> extras;
+    loader::MemoryImage extraImage(size_t index) const;
 
     loader::ObjectFile *kernelObj = nullptr;
     // Keep a separate copy of the kernel's symbol table so we can add things

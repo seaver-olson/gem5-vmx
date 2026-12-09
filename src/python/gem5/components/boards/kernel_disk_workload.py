@@ -158,9 +158,10 @@ class KernelDiskWorkload:
 
         :param kernel: The kernel to boot.
         :param disk_image: The disk image to mount.
-        :param bootloader: The current implementation of the ARM board requires
-                           three resources to operate -- kernel, disk image,
-                           and, a bootloader.
+        :param bootloader: Board-specific bootloader. X86Board accepts an
+                           optional statically linked x86-64 ELF. It runs in
+                           long mode with RSI pointing to Linux boot_params
+                           and RDI holding the kernel entry point.
         :param readfile: An optional parameter stating the file to be read by
                          by ``m5 readfile``.
         :param readfile_contents: An optional parameter stating the contents of
@@ -189,6 +190,9 @@ class KernelDiskWorkload:
         # Set the disk device
         self._disk_device = disk_device
 
+        # Boards may need the bootloader when constructing their workload.
+        self._bootloader = [bootloader.get_local_path()] if bootloader else []
+
         # If we are setting a workload of this type, we need to run as a
         # full-system simulation.
         self._set_fullsystem(True)
@@ -203,14 +207,6 @@ class KernelDiskWorkload:
             root_value=self.get_default_kernel_root_val(disk_image=disk_image),
             disk_device=self._disk_device or self.get_disk_device(),
         )
-
-        # Setting the bootloader information for ARM board. The current
-        # implementation of the ArmBoard class expects a boot loader file to be
-        # provided along with the kernel and the disk image.
-
-        self._bootloader = []
-        if bootloader is not None:
-            self._bootloader.append(bootloader.get_local_path())
 
         # Set the readfile.
         if readfile:
